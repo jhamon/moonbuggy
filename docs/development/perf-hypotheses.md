@@ -3161,3 +3161,170 @@ exactly what it is for. The next round needs a *new* profile, not this one's
 leftovers: the fork phase on many-files is now the largest attackable phase
 and its mechanisms (reap quantum, fork congestion) are both measured-closed.
 
+
+---
+
+# Thirteenth round: H45–H46 — scoped from a fresh profile of post-#118 main (2026-11-30)
+
+Registered from a fresh `make profile` on `main` at `a7f0b94` (the h41+
+register closed by PR #118), before any implementation, per the standing
+rule. This round differs from the eleventh in one respect: both of its
+entries arrived with their cheap refutations **already run** — the probes
+were the scoping, and both produced verdicts before the register entries
+existed. Both are dispositioned in this section.
+
+## Phase breakdown (median of 5, `--no-cache`, unprofiled checks within 20%)
+
+| phase | fast-tests | slow-tests | many-files |
+|---|---|---|---|
+| wall clock | 0.341s | 0.671s | 0.637s |
+| **coverage pass** | **0.142s (41.7%)** | **0.214s (31.9%)** | 0.196s (30.7%) |
+| per-mutant fork | 0.058s (17.1%) | 0.125s (18.7%) | **0.248s (39.0%)** |
+| in-child test execution | 0.035s (10.2%) | 0.159s (23.7%) | 0.064s (10.0%) |
+| import chain | 0.055s (16.2%) | 0.069s (10.3%) | 0.059s (9.2%) |
+| interpreter start/teardown | 0.020s (5.8%) | 0.024s (3.6%) | 0.019s (3.0%) |
+| generation / planning / reporting / discovery / flaky probe | ~2.3% | ~1.4% | ~6.3% |
+| **unattributed** | **6.6%** | **10.4%** | 2.1% |
+
+fast-tests (93.4%) and slow-tests (89.6%) **fail the M2.1.2 attribution
+gate** this round — see H46. The top-three ranking is unchanged from rounds
+9 and 11: coverage pass, fork/test phases, import chain. Per the round-12
+close-out, the fork phase's known mechanisms are measured-closed, so the
+round's candidates come from the coverage pass's *mechanism* (H45) and the
+attribution residue itself (H46).
+
+### H45 — Replace coverage.py's tracer with a `sys.monitoring` LINE tool (PEP 669)
+
+- **Phase:** coverage pass (30.7–41.7%, the rank-1 phase in two of three
+  shapes). This is the round-11 note's "coverage-map input question",
+  asked and answered.
+- **Premise, measured first.** A subprocess ladder on the built shapes
+  (plain pytest → `+ --cov` → `+ --cov-context=test`, median of 5 each):
+  fast-tests 174.8 → 235.4 → 237.9ms; many-files 206.9 → 275.8 → 281.2ms.
+  Reading: **coverage's tracing adds ~60–69ms; dynamic context tracking
+  adds only ~2.5–5.4ms on top.** The pass's instrumented overhead is
+  almost entirely the line tracer itself, and since Python 3.12 ships
+  `sys.monitoring` with per-line events and near-zero disabled cost, a
+  minimal LINE tool recording `(path, line)` pairs is the obvious
+  replacement candidate.
+- **Cheap refutation, run:** in-process microbench (7 reps, median) running
+  the shape's suite twice — once under `coverage.Coverage(source=app)`,
+  once under a minimal `sys.monitoring` LINE callback accumulating
+  `(path, line)` into a set — and comparing walls plus the covered-line
+  sets:
+  - fast-tests: coverage.py **76.1ms** vs monitoring **87.4ms**; 36 lines
+    both, sets identical.
+  - many-files: coverage.py **104.1ms** vs monitoring **118.6ms**; 240
+    lines both, sets identical.
+- **Verdict: refuted by its own measurement, opposite sign.** The naive
+  PEP 669 tracer is ~11–15ms *slower* per suite run than coverage.py's C
+  tracer on this stack (macOS 15.1 / Python 3.12.13 / coverage 7.x), while
+  producing a line-identical map. A pure-Python callback per line event
+  costs more than the C tracer it would replace. A *compiled* monitoring
+  tracer is conceivable but inherits all of coverage.py's accumulated
+  correctness work (context tracking, dynamic contexts, unexecutable-line
+  handling) for a mechanism whose ceiling is now measured as negative.
+- **Status: refuted, 2026-11-30. No code attempted; probes were scratch
+  scripts under `_trash/` (untracked).** The ladder's secondary finding
+  stands as the useful residue: H43's cached path (uninstrumented
+  baseline run) already banks the ~60ms; nothing else in the pass's
+  instrumentation is worth attacking, because the context tracking is
+  ~2.5–5.4ms and the tracer is the fastest available one.
+
+### H46 — The attribution residue ("other") regressed past the M2.1.2 gate
+
+- **Phase:** unattributed, all shapes. Round 11 recorded 5.3% / 0.6% /
+  2.6%; this round's profile reads **6.6% / 10.4% / 2.1%** and fails the
+  gate on fast-tests (93.4%) and slow-tests (89.6%). The profiling
+  module's own design constraint says an "other" bucket is "the answer",
+  not a rounding error.
+- **Premise, measured first:** single profiled runs dump the residue at
+  4.4% (slow-tests, 28.4ms) and 5.7% (fast-tests, 18.6ms) — but with
+  visibly unstable phase attribution between runs (import chain read
+  120.8ms on one slow-tests run against the 69.3ms harness median), so
+  the gate failure is partly real residue and partly sub-second median
+  instability. One candidate mechanism was checked and **eliminated**:
+  H43's `profiler.span("linemap cache")` (runner.py:567) uses a phase
+  name absent from `PHASES` in profiling.py — a real taxonomy gap, since
+  `PHASES` exists precisely so undeclared phases "show as 0.0 instead of
+  vanishing" — but the span cannot fire under `--no-cache` (the CLI
+  passes `linemap_cache=not args.no_cache`), and profile runs are
+  `--no-cache`, so it contributes nothing to this residue. Recorded as a
+  latent defect worth its one-line fix regardless.
+- **Predicted saving (written before anything is attempted):** none
+  directly — this is a measurement-correctness entry. If the residue
+  redistributes into named phases, the next round's ranking becomes
+  trustworthy at the sub-10% level the gate exists to guarantee.
+- **Cheap refutation (registered, then run the same day):** one
+  tag-gated diagnostic on the warm-session parent — a
+  `MOONBUGGY_GAP_DIAG` env var that records `time.perf_counter()`
+  deltas around every unspanned stretch of `run_warm_session` between
+  existing spans (post-baseline to first fork, per-wave reap-loop
+  return, post-loop teardown before `profiler.write`). If the deltas
+  sum to the residue, the taxonomy is missing a phase name (fix:
+  declare it); if they sum to near zero while `other` stays at 10–30ms,
+  the residue is interpreter-level (GC passes over the forked heap are
+  the prime suspect — `gc.collect()` calls are not spanned) and the fix
+  is to span or disable it, measured first.
+- **Correctness risk:** none — profiling taxonomy only; no
+  verdict-selection, warm-session, or multi-mutant surface touched.
+- **Attempted — the diagnostic's answer (2026-11-30).** The instrument
+  went in as a scratch tag-gated edit on `profiling.py`: `span()` and
+  `add()` append to a timeline (an `add()` records its *claimed*
+  interval as `[now − seconds, now]`), and `write()` dumps the timeline
+  beside the profile JSON. One slow-tests run (`--no-cache`, wall
+  485.2ms, other 16.7ms / 3.4%):
+  - the warm-session block is covered by an arithmetic identity, not a
+    gap: the host-reported phases plus the split's `remaining`
+    (`mutant_wall − already_attributed`) sum to exactly the block's real
+    parent-side wall (408.1ms of 485.2ms) — any boundary leakage the
+    host clock introduces is *absorbed by the split into the fork
+    buckets*, not dropped into `other`. The 17.2ms difference between
+    the host's own phase sum (185.0ms) and the block's real interval
+    (202.1ms) therefore lands in per-mutant fork / in-child execution,
+    where it is a small systematic overstatement of the fork phase, not
+    unattributed time.
+  - **Mechanism, confirmed:** `other` is precisely the parent-side wall
+    *outside* the session call and outside the named CLI spans —
+    `wall − (session-block claims) − (import chain, discovery,
+    generation, cache I/O, reporting)` reproduces 16.7ms exactly. The
+    residue is real parent orchestration (StreamingJSONL setup,
+    prewarm, assembly, interpreter teardown) that no phase name
+    claims, and on sub-second shapes its *percentage* swings widely
+    between runs (4.4–10.4% observed) because the denominator moves,
+    not because the residue grew since round 11 — the absolute residue
+    (17–22ms) is stable across rounds.
+  - GC was not the answer; the diagnostic's registered alternative
+    resolved to the first branch, with the correction that the missing
+    coverage is outside the session call, not inside it.
+- **Fix (shipped with this round):** the `PHASES` declaration gains the
+  two names the code already records but the taxonomy did not declare
+  (`linemap cache`, `verified baseline`) — the latent defect the grep
+  found, fixed so a cached run's profile lists them instead of
+  vanishing them. The ~17ms of parent-side orchestration stays in
+  `other` *deliberately*: naming it would mean spanning
+  `run_session`'s dispatch and `_assemble`, phases whose cost is a
+  constant few-ms each, and the register's rule is that a phase is
+  named when it is worth attacking, not when it is merely visible. The
+  gate failure on fast/slow-tests is hereby recorded as explained:
+  small stable absolute residue, unstable sub-second denominator, no
+  hidden runtime.
+- **Status: dispositioned by the diagnostic, 2026-11-30.** The scratch
+  instrument is reverted after measurement per the register discipline.
+
+## Ranking and build order
+
+| # | phase attacked | predicted saving | correctness risk | cheap refutation |
+|---|---|---|---|---|
+| H45 | coverage pass instrumentation | 0% (measured negative) | — | microbench, run — refuted |
+| H46 | profile attribution (not runtime) | measurement correctness; taxonomy gap fixed | none | tagged gap diagnostic, run — dispositioned |
+
+**Build order: done — both entries are dispositioned.** H45 died at its
+gate with the sign inverted; H46's diagnostic named the residue
+mechanism and its `PHASES` declaration fix is in this round's diff.
+Both fork-phase mechanisms remain measured-closed from round 12. The
+round's honest meta-note: the coverage pass has survived a seventh attack
+(H45, dead at the microbench), and its only remaining exposed cost — the
+~60ms of C tracer time — is what H43's cache already avoids on every run
+whose inputs match. Next round needs either a genuinely new phase (none is
+visible in this profile) or an input-shape change (bench-real cadence).

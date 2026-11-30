@@ -64,6 +64,8 @@ PHASES = (
     "warm-session startup",
     "coverage pass",
     "flaky probe",
+    "linemap cache",
+    "verified baseline",
     "planning",
     "per-mutant fork",
     "in-child test execution",
