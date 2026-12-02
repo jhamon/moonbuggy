@@ -3327,4 +3327,87 @@ round's honest meta-note: the coverage pass has survived a seventh attack
 (H45, dead at the microbench), and its only remaining exposed cost — the
 ~60ms of C tracer time — is what H43's cache already avoids on every run
 whose inputs match. Next round needs either a genuinely new phase (none is
-visible in this profile) or an input-shape change (bench-real cadence).
+|visible in this profile) or an input-shape change (bench-real cadence).
+
+
+---
+
+# Round 14 scoping: no attackable phase in the fresh post-#120 profile — the register is open-loop closed (2026-12-01)
+
+## Fresh phase breakdown (median of 5, `--no-cache`, post-PR-#120 main at `c76002b`)
+
+| phase | fast-tests | slow-tests | many-files |
+|---|---|---|---|
+| wall clock | 0.406s | 0.605s | 0.815s |
+| **coverage pass** | **0.143s (35.3%)** | **0.181s (29.9%)** | 0.185s (22.7%) |
+| per-mutant fork | 0.116s (28.4%) | 0.218s (36.1%) | **0.406s (49.8%)** |
+| import chain | 0.057s (14.0%) | 0.056s (9.2%) | 0.060s (7.3%) |
+| in-child test execution | 0.029s (7.0%) | 0.098s (16.2%) | 0.070s (8.6%) |
+| interpreter start/teardown | 0.027s (6.5%) | 0.024s (3.9%) | 0.033s (4.1%) |
+| generation / planning / reporting / discovery / flaky probe | ~1.6% | ~1.4% | ~5.4% |
+| unattributed | 6.5% (gate borderline) | 2.5% | 2.0% |
+
+M2.1.4 unprofiled checks PASS on all three shapes (0.97x / 1.03x / 0.95x);
+M2.1.2 PASS on slow-tests and many-files, borderline on fast-tests (93.5%,
+one run of 5 — the round-13 disposition explains this as a stable ~17–22ms
+absolute residue against an unstable sub-second denominator, and the
+fresh profile's absolute residue matches at 26ms/1.5–6.5%). The
+distribution is unchanged from round 13: no new phase appeared, no phase
+grew past a threshold the register has not already attacked.
+
+## Cross-check against the register
+
+Every named phase now sits behind a measured-closed or landed mechanism:
+
+- **Coverage pass** (rank 1 or 2 in every shape): seven attacks survived —
+  H39/H39-mechanism-1 (refuted), H43 (landed, PR #115 — banks the ~60ms
+  C-tracer cost on every cache-matching run), H45 (refuted with opposite
+  sign at the microbench). The pass's only remaining exposed cost is the
+  ~60ms tracer itself, which is the fastest available instrument measured.
+- **Per-mutant fork** (rank 1 or 2 in every shape): H42 (reap-loop batching,
+  refuted — loop not spinning), H44 (`posix_spawn`, refuted — negative
+  delta ~2–3ms/child). Mechanisms measured-closed.
+- **Import chain** (~7–14%): H41 (defer parent's `import pytest`, refuted
+  by scratch A/B). The residual cost is the child's pytest import
+  (~90ms, H29), a measured constant of the subprocess model.
+- **In-child test execution** (7–16%): the G2 verdict surface; by policy a
+  correctness-escalation trigger, not an optimization target.
+- **Interpreter start/teardown** (3–6.5%): interpreter constant; below
+  every attack threshold the register has used.
+- **Attribution residue**: H46's diagnostic named it precisely
+  (~17–22ms stable parent-side orchestration, deliberately unnamed).
+
+No phase is both large and unattacked. There is no honest H47 to
+register from this profile.
+
+## Bench-real cadence check
+
+`make bench-real-drift` on the same main: 277.8s / 381 mutants /
+1.3714 mut/s — byte-identical to the priming baseline (real
+more-itertools v11.1.0, 2026-09-29). No drift, no regression, no new
+signal from the real-project surface. (This run armed the drift check;
+the baseline row is untouched.)
+
+## Verdict: close the round, no hypothesis forced
+
+The standing rule said: find a genuinely new phase, or shift cadence, or
+close with an honest meta-note. This profile offers no new phase, and the
+bench-real drift check is clean, so the honest close-out is:
+
+**The optimization register for the current architecture is effectively
+exhausted.** Every mechanism in the phase profile has been attacked,
+refuted with numbers, or landed and banked. The wall is now structural:
+the subprocess-per-mutant model's constants (child pytest import ~90ms,
+fork ~0.8ms/child from a loaded parent, interpreter start ~25ms) and the
+coverage pass's C tracer (~60ms, cached by H43) are the measured floor of
+this design. Further gains require changing the architecture — e.g.
+in-process multi-mutant execution or a persistent worker process — and
+both are hard escalation triggers under the standing rules: they require
+@moonbuggy-boss sign-off and @moonbuggy-qa correctness review of verdict
+selection and the warm-session contract. That decision is not a
+hypothesis for this register; it is an architecture proposal.
+
+**Recommended next cadence:** bench-real drift on every perf-affecting
+merge (already armed), plus periodic re-profiling only after any
+architecture-level change lands. No H47+ entries until then.
+
