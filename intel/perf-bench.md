@@ -5,5 +5,5 @@ Bench gate: **PASS**. Gate host: Linux 7.0.0-1020-azure. The gate compares runs 
 
 | date | commit | suite | wall_s | mut | mut/sec |
 |------|--------|------|------:|----:|--------:|
-| 2026-12-11 | 0da5d4c | speed |    0.91 | 96 |    105.8 |
-| 2026-12-11 | 0da5d4c | fixture |    8.98 | 29 |      3.2 |
+| 2026-12-12 | 7f5c984 | speed |    0.77 | 96 |    123.9 |
+| 2026-12-12 | 7f5c984 | fixture |    8.62 | 29 |      3.4 |
