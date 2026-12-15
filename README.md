@@ -326,6 +326,10 @@ run pays for.
 
 ### Options
 
+Options shared with a subcommand, such as `--output-dir` for `why`, also work before its name.
+An option supplied again after the subcommand takes precedence; repeatable options such as
+`--pytest-arg` keep entries from both positions in order.
+
 Nothing below is required.
 
 ```

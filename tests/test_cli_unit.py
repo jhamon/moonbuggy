@@ -54,6 +54,51 @@ def test_interrupt_returns_130_not_a_traceback(monkeypatch):
     assert main([]) == 130
 
 
+@pytest.mark.parametrize(
+    ("argv", "key", "expected"),
+    [
+        (["--output-dir", "other", "why", "id"], "output_dir", "other"),
+        (
+            ["--pytest-arg=--ignore=tests/integration", "why", "id"],
+            "pytest_arg",
+            ["--ignore=tests/integration"],
+        ),
+        (["--timeout", "60", "run", "id"], "timeout", 60),
+        (["--json", "operators"], "json", True),
+        (["--output-dir", "other", "export"], "output_dir", "other"),
+        (["--flaky-probe", "1", "why", "id"], "flaky_probe", 1),
+        (["--jobs", "0", "run", "id"], "jobs", 0),
+        (["--include-logging-mutants", "why", "id"], "include_logging_mutants", True),
+        (
+            ["--logger-name", "audit", "run", "id", "--logger-name", "report"],
+            "logger_name",
+            ["audit", "report"],
+        ),
+        (
+            ["--pytest-arg=-q", "why", "id", "--pytest-arg=-s"],
+            "pytest_arg",
+            ["-q", "-s"],
+        ),
+    ],
+)
+def test_shared_options_are_kept_before_subcommands(argv, key, expected):
+    assert getattr(_build_parser().parse_args(argv), key) == expected
+
+
+def test_a_later_scalar_option_wins_and_subcommand_defaults_stay_the_same():
+    parser = _build_parser()
+    args = parser.parse_args(
+        ["--output-dir", "left", "why", "id", "--output-dir", "right"]
+    )
+    assert args.output_dir == "right"
+    assert args.flaky_probe == 0
+    assert parser.parse_args(["run", "id"]).jobs == 1
+    root = parser.parse_args(["--output-dir", "why"])
+    assert root.output_dir == "why"
+    assert root.jobs == 0
+    assert root.flaky_probe == 1
+
+
 def test_report_flag_rejects_an_unknown_value():
     """argparse's own validation, pinned so a typo fails fast and clearly."""
     with pytest.raises(SystemExit):

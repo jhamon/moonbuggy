@@ -1,6 +1,8 @@
 """argparse builders: the CLI grammar."""
 
 import argparse
+from collections.abc import Iterable
+from typing import TypeVar, overload
 
 from .. import __version__
 from ..accepted import (
@@ -8,9 +10,49 @@ from ..accepted import (
 )
 from .constants import DEFAULT_OUTPUT_DIR
 
+_NamespaceT = TypeVar("_NamespaceT")
+
+
+class _CommandParser(argparse.ArgumentParser):
+    """Resolve defaults and repeatable options after both command levels are parsed."""
+
+    @overload
+    def parse_args(
+        self, args: Iterable[str] | None = None, namespace: None = None
+    ) -> argparse.Namespace: ...
+    @overload
+    def parse_args(
+        self, args: Iterable[str] | None, namespace: _NamespaceT
+    ) -> _NamespaceT: ...
+    @overload
+    def parse_args(self, *, namespace: _NamespaceT) -> _NamespaceT: ...
+
+    def parse_args(
+        self, args: Iterable[str] | None = None, namespace: _NamespaceT | None = None
+    ) -> argparse.Namespace | _NamespaceT:
+        """Parse arguments and combine the options from both command levels.
+
+        Args:
+            args: arguments without the executable name, or None for sys.argv.
+            namespace: an optional object to populate instead of a new namespace.
+
+        Returns:
+            The populated namespace.
+        """
+        parsed = super().parse_args(args, namespace)
+        values = vars(parsed)
+        command = values["command"]
+        if values["jobs"] is None:
+            values["jobs"] = 1 if command == "run-one" else 0
+        if values["flaky_probe"] is None:
+            values["flaky_probe"] = 0 if command == "why" else 1
+        for option in ("pytest_arg", "logger_name"):
+            values[option] = [*values[option], *values.pop(f"subcommand_{option}", [])]
+        return parsed
+
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CommandParser(
         prog="moonbuggy",
         description="Fast, agent-first mutation testing for Python.",
         epilog=_EPILOG,
@@ -26,11 +68,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _add_run_arguments(parser)
 
-    sub = parser.add_subparsers(dest="command")
+    # An omitted child option must not replace a value parsed before the command.
+    sub = parser.add_subparsers(dest="command", parser_class=argparse.ArgumentParser)
     show = sub.add_parser("show", help="print the full record for one mutant id")
     show.add_argument("mutant_id", help="the mutant to print, as printed in `id=...`")
     show.add_argument(
-        "--output-dir", default=DEFAULT_OUTPUT_DIR, help=_SHOW_OUTPUT_DIR_HELP
+        "--output-dir", default=argparse.SUPPRESS, help=_SHOW_OUTPUT_DIR_HELP
     )
     show.set_defaults(command="show")
 
@@ -49,11 +92,15 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="?",
         help="the mutant to accept, as printed in `id=...` (omit for --list)",
     )
-    accept.add_argument("--project", default=".", help="project root (default: cwd)")
     accept.add_argument(
-        "--output-dir", default=DEFAULT_OUTPUT_DIR, help=_READ_OUTPUT_DIR_HELP
+        "--project", default=argparse.SUPPRESS, help="project root (default: cwd)"
     )
-    accept.add_argument("--accept-file", default=None, help=_ACCEPT_FILE_HELP)
+    accept.add_argument(
+        "--output-dir", default=argparse.SUPPRESS, help=_READ_OUTPUT_DIR_HELP
+    )
+    accept.add_argument(
+        "--accept-file", default=argparse.SUPPRESS, help=_ACCEPT_FILE_HELP
+    )
     accept.add_argument(
         "-r",
         "--reason",
@@ -103,30 +150,35 @@ def _add_run_one_parser(
         "set. Matching SURVIVED alone silently drops every NO_COVERAGE "
         "finding, which this command handles and gates on just the same",
     )
-    one.add_argument("--project", default=".", help="project root (default: cwd)")
     one.add_argument(
-        "--source", default=None, help="directory to mutate (default: discovered)"
+        "--project", default=argparse.SUPPRESS, help="project root (default: cwd)"
     )
     one.add_argument(
-        "--output-dir", default=DEFAULT_OUTPUT_DIR, help=_READ_OUTPUT_DIR_HELP
+        "--source",
+        default=argparse.SUPPRESS,
+        help="directory to mutate (default: discovered)",
+    )
+    one.add_argument(
+        "--output-dir", default=argparse.SUPPRESS, help=_READ_OUTPUT_DIR_HELP
     )
     one.add_argument(
         "--timeout",
         type=float,
-        default=30.0,
+        default=argparse.SUPPRESS,
         help="seconds before a mutant is called TIMEOUT (default: 30)",
     )
     one.add_argument(
         "-n",
         "--workers",
         type=int,
-        default=0,
+        default=argparse.SUPPRESS,
         help="pytest-xdist workers per mutant run (default: 0, serial)",
     )
     one.add_argument(
         "--pytest-arg",
+        dest="subcommand_pytest_arg",
         action="append",
-        default=[],
+        default=argparse.SUPPRESS,
         metavar="ARG",
         help="extra argument passed to every pytest run, including the "
         "coverage pass (repeatable). Pass the same ones your full run uses, "
@@ -135,7 +187,7 @@ def _add_run_one_parser(
     one.add_argument(
         "--flaky-probe",
         type=int,
-        default=1,
+        default=argparse.SUPPRESS,
         metavar="N",
         help="extra unmutated suite runs used to detect flaky tests "
         "(default: 1, 0 disables)",
@@ -144,7 +196,7 @@ def _add_run_one_parser(
         "-j",
         "--jobs",
         type=int,
-        default=1,
+        default=argparse.SUPPRESS,
         metavar="N",
         help="mutant runs to hold open at once. Each is still its own pytest "
         "subprocess with its own fresh verdict, so the verdicts are identical "
@@ -177,18 +229,19 @@ def _add_run_one_parser(
         "--against survivors.jsonl --flaky-probe 0` -- one coverage pass "
         "serves every id (~5s/id on the C3 receipt, vs ~122s one at a time)",
     )
-    _add_logging_arguments(one)
-    one.add_argument("--accept-file", default=None, help=_ACCEPT_FILE_HELP)
+    _add_logging_arguments(one, subcommand=True)
+    one.add_argument("--accept-file", default=argparse.SUPPRESS, help=_ACCEPT_FILE_HELP)
     one.add_argument(
         "--no-cache",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="do not record the fresh verdict in the cache. `moonbuggy run` "
         "never *reads* the cache for its targets, with or without this",
     )
     one.add_argument(
         "--report",
         choices=["human", "agent"],
-        default=None,
+        default=argparse.SUPPRESS,
         help="output format: 'human' for a readable block per mutant, 'agent' "
         "for the same one-line-per-mutant format results.txt uses "
         "(default: human at a terminal, agent when piped)",
@@ -223,17 +276,21 @@ def _add_why_parser(
         help="mutant ids, as printed in `id=...`. `-` reads them from stdin, "
         "one per line, exactly as `moonbuggy run` does",
     )
-    why.add_argument("--project", default=".", help="project root (default: cwd)")
     why.add_argument(
-        "--source", default=None, help="directory to mutate (default: discovered)"
+        "--project", default=argparse.SUPPRESS, help="project root (default: cwd)"
     )
     why.add_argument(
-        "--output-dir", default=DEFAULT_OUTPUT_DIR, help=_READ_OUTPUT_DIR_HELP
+        "--source",
+        default=argparse.SUPPRESS,
+        help="directory to mutate (default: discovered)",
+    )
+    why.add_argument(
+        "--output-dir", default=argparse.SUPPRESS, help=_READ_OUTPUT_DIR_HELP
     )
     why.add_argument(
         "--timeout",
         type=float,
-        default=30.0,
+        default=argparse.SUPPRESS,
         help="the --timeout the run being explained uses. Not waited on here "
         "-- nothing is run -- but it is part of the cache key, so an "
         "explanation with the wrong one describes the wrong entry "
@@ -241,8 +298,9 @@ def _add_why_parser(
     )
     why.add_argument(
         "--pytest-arg",
+        dest="subcommand_pytest_arg",
         action="append",
-        default=[],
+        default=argparse.SUPPRESS,
         metavar="ARG",
         help="extra argument passed to the coverage pass (repeatable). Pass "
         "the same ones your full run uses, or selection and the cache key "
@@ -251,23 +309,25 @@ def _add_why_parser(
     why.add_argument(
         "--flaky-probe",
         type=int,
-        default=0,
+        default=argparse.SUPPRESS,
         metavar="N",
         help="extra unmutated suite runs used to detect flaky tests "
         "(default: 0). Off by default because `why` measures nothing and a "
         "probe is a measurement; raise it to have a flaky selection reported",
     )
-    _add_logging_arguments(why)
-    why.add_argument("--accept-file", default=None, help=_ACCEPT_FILE_HELP)
+    _add_logging_arguments(why, subcommand=True)
+    why.add_argument("--accept-file", default=argparse.SUPPRESS, help=_ACCEPT_FILE_HELP)
     why.add_argument(
         "--no-cache",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="skip the cache lookup and report selection only. `moonbuggy "
         "why` never writes to the cache, with or without this",
     )
     why.add_argument(
         "--json",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="emit one JSON object per mutant, one per line, in the same "
         "JSONL *format* results.jsonl uses. The fields are `why`'s own -- "
         "selection and cache keys -- not a result record, so there is no "
@@ -309,7 +369,7 @@ def _add_export_parser(
     )
     export.add_argument(
         "--output-dir",
-        default=DEFAULT_OUTPUT_DIR,
+        default=argparse.SUPPRESS,
         help=_READ_OUTPUT_DIR_HELP,
     )
     export.set_defaults(command="export")
@@ -340,6 +400,7 @@ def _add_operators_parser(
     listing.add_argument(
         "--json",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="print the listing to stdout as a single JSON object and nothing "
         "else -- `operators` and `tiers`, so an agent can enumerate rather "
         "than parse a table",
@@ -347,7 +408,9 @@ def _add_operators_parser(
     listing.set_defaults(command="operators")
 
 
-def _add_logging_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_logging_arguments(
+    parser: argparse.ArgumentParser, *, subcommand: bool = False
+) -> None:
     """Add the logging-policy flags to one subcommand's parser.
 
     Shared rather than repeated because the policy has to be identical across
@@ -356,19 +419,22 @@ def _add_logging_arguments(parser: argparse.ArgumentParser) -> None:
     contradict each other about unchanged source.
 
     Args:
-        parser: the subcommand parser to add them to.
+        parser: the parser to add them to.
+        subcommand: whether the parser inherits full-run options.
     """
     parser.add_argument(
         "--include-logging-mutants",
         action="store_true",
+        default=argparse.SUPPRESS if subcommand else False,
         help="run mutants that sit inside a logging call's arguments instead "
         "of reporting them SKIPPED. They are unkillable unless your tests "
         "assert on log output -- which is exactly when you want this",
     )
     parser.add_argument(
         "--logger-name",
+        dest="subcommand_logger_name" if subcommand else "logger_name",
         action="append",
-        default=[],
+        default=argparse.SUPPRESS if subcommand else [],
         metavar="NAME",
         help="also treat this receiver name as a logger (repeatable). For a "
         "project that wraps the stdlib logger: `--logger-name audit` makes "
@@ -441,7 +507,7 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--jobs",
         type=int,
-        default=0,
+        default=None,
         help="mutants to run concurrently (default: CPU count, or one fewer "
         "with -n/--workers, which needs a core for the parent process)",
     )
@@ -487,7 +553,7 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--flaky-probe",
         type=int,
-        default=1,
+        default=None,
         metavar="N",
         help="extra unmutated suite runs used to detect flaky tests; "
         "a test whose outcome varies makes every mutant it covers "
