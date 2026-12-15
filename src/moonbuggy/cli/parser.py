@@ -621,6 +621,8 @@ Exit codes:
 
   --fail-on-unexplained narrows 1 to the findings the ledger does not explain.
   Without it, a run whose every finding is accepted still exits 1.
+  If more than half of non-skipped mutants are SUSPICIOUS or TIMEOUT,
+  a warning goes to stderr without changing the exit code.
 
 Caching:
   A stored verdict is reused only when nothing it depends on has changed: the

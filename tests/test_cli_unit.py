@@ -32,6 +32,55 @@ from moonbuggy.cli import (
 from moonbuggy.mutant import Mutant
 from moonbuggy.operators import DEFAULT_TIER, tier_members
 from moonbuggy.report import FINDING_STATUSES, STATUS_KEYWORDS
+from moonbuggy.runner import Result
+
+
+@pytest.mark.parametrize(
+    ("statuses", "warning"),
+    [
+        (("SUSPICIOUS", "SUSPICIOUS"), "2 of 2 attempted mutants"),
+        (("TIMEOUT", "SUSPICIOUS", "SKIPPED"), "2 of 2 attempted mutants"),
+        (("SUSPICIOUS", "TIMEOUT", "KILLED"), "2 of 3 attempted mutants"),
+        (("TIMEOUT", "KILLED"), None),
+        (("SKIPPED", "SKIPPED"), None),
+    ],
+)
+def test_run_warns_when_most_attempted_mutants_have_no_verdict(
+    tmp_path, monkeypatch, capsys, statuses, warning
+):
+    # Supply runner results to the real CLI reporting path without running
+    # a test subprocess for each mutant.
+    src = tmp_path / "src" / "demo"
+    src.mkdir(parents=True)
+    (src / "__init__.py").write_text(
+        "def compute(n):\n    a = n + 1\n    b = a * 2\n    return b - 3\n",
+        encoding="utf-8",
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_demo.py").write_text(
+        "def test_nothing():\n    pass\n", encoding="utf-8"
+    )
+
+    def execute(**kwargs):
+        mutants = kwargs["mutants"]
+        assert len(mutants) >= len(statuses)
+        results = [
+            Result(mutant, status, tests_run=1, duration=0.01)
+            for mutant, status in zip(mutants[: len(statuses)], statuses, strict=True)
+        ]
+        return kwargs["output_dir"] / "results.jsonl", results
+
+    monkeypatch.setattr("moonbuggy.cli.exec._execute_mutants", execute)
+    assert main(["--project", str(tmp_path), "--json", "--quiet", "--no-cache"]) == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["exit_code"] == 0
+    assert summary["total"] == len(statuses)
+    if warning is None:
+        assert "attempted mutants" not in captured.err
+    else:
+        assert warning in captured.err
 
 
 def test_harden_streams_makes_encoding_errors_non_fatal(monkeypatch):

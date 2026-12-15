@@ -328,6 +328,16 @@ def _run(args: argparse.Namespace) -> int:
     for warning in _ledger_warnings(acceptance):
         print(warning, file=sys.stderr)
 
+    inconclusive = counts["SUSPICIOUS"] + counts["TIMEOUT"]
+    attempted = sum(counts.values()) - counts["SKIPPED"]
+    if inconclusive * 2 > attempted:
+        print(
+            f"moonbuggy: warning: {inconclusive} of {attempted} attempted mutants "
+            f"had no reliable verdict ({counts['SUSPICIOUS']} SUSPICIOUS, "
+            f"{counts['TIMEOUT']} TIMEOUT).",
+            file=sys.stderr,
+        )
+
     return code
 
 

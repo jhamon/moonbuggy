@@ -642,6 +642,11 @@ docs.
 | 2 | did not run: bad layout, red baseline, no tests, unreadable source, unreadable accept file |
 | 130 | interrupted (Ctrl-C); the partial `results.jsonl` written so far is valid |
 
+If more than half of the non-skipped mutants are `SUSPICIOUS` or `TIMEOUT`,
+the CLI warns on stderr, including in quiet and JSON modes. The exit code
+still gates on findings; the warning distinguishes an inconclusive run from
+one with reliable verdicts and no findings.
+
 With `--fail-on-unexplained`, exit `1` means something narrower: at least one
 finding that is neither killed nor covered by a live entry in the
 accepted-equivalents ledger. A stale acceptance — one whose line has changed
