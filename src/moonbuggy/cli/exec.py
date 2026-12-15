@@ -330,7 +330,16 @@ def _run(args: argparse.Namespace) -> int:
 
     inconclusive = counts["SUSPICIOUS"] + counts["TIMEOUT"]
     attempted = sum(counts.values()) - counts["SKIPPED"]
-    if inconclusive * 2 > attempted:
+    if attempted == 0:
+        # An all-SKIPPED run measured nothing: every mutant was suppressed.
+        # Without this, the run is indistinguishable from one that tried the
+        # whole suite and found no survivors -- exit 0 and zero findings.
+        print(
+            f"moonbuggy: warning: all {counts['SKIPPED']} mutants were skipped; "
+            "nothing was measured.",
+            file=sys.stderr,
+        )
+    elif inconclusive * 2 > attempted:
         print(
             f"moonbuggy: warning: {inconclusive} of {attempted} attempted mutants "
             f"had no reliable verdict ({counts['SUSPICIOUS']} SUSPICIOUS, "

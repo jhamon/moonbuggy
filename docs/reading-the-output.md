@@ -647,6 +647,11 @@ the CLI warns on stderr, including in quiet and JSON modes. The exit code
 still gates on findings; the warning distinguishes an inconclusive run from
 one with reliable verdicts and no findings.
 
+If every mutant was `SKIPPED` so none were attempted, the CLI warns on stderr
+naming the skipped count, including in quiet and JSON modes. The exit code is
+unchanged: a warning distinguishes "nothing to report" from "nothing was
+measured", while the gate still answers only for findings.
+
 With `--fail-on-unexplained`, exit `1` means something narrower: at least one
 finding that is neither killed nor covered by a live entry in the
 accepted-equivalents ledger. A stale acceptance — one whose line has changed
