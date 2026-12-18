@@ -1,19 +1,19 @@
 {
-  "commit": "e0d7ab4",
+  "commit": "bd71459",
   "harness": "bench_mutation.py",
-  "host": "Linux 7.0.0-1020-azure",
+  "host": "Linux 7.0.0-1024-azure",
   "hypothesis": "baseline",
-  "median": 0.922,
-  "min": 0.9067,
+  "median": 1.3411,
+  "min": 1.3245,
   "moonbuggy": "0.2.0",
   "mutants": 96,
-  "mutants_per_sec": 104.1262,
-  "naive_control": 31.7096,
+  "mutants_per_sec": 71.5812,
+  "naive_control": 52.0564,
   "purpose": "bench",
   "python": "3.12.16",
   "runs": 3,
   "schema": 1,
   "suite": "speed",
-  "timestamp": "2026-12-09T15:49:18+00:00",
-  "wall_clock": 0.922
+  "timestamp": "2026-12-18T09:03:19+00:00",
+  "wall_clock": 1.3411
 }
