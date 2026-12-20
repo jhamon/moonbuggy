@@ -39,7 +39,12 @@ from .runner import Result
 # 4: `killreason`, which carries the stable reason enumeration for every
 #    verdict (assertion_failed, test_errored, execution_crash, flaky_probe,
 #    or null).
-RECORD_SCHEMA = 4
+# 5: `child_output_tail`, the captured child output on the verdicts where a crashed
+#    or hung child left evidence behind (#126). Evidence, never verdict
+#    input: no status mapping changed, and a record's `killreason` token
+#    vocabulary is untouched. A null tail on an old record reads as "not
+#    captured", which is exactly what an older version did.
+RECORD_SCHEMA = 5
 
 # The version of the run summary -- `summary.json` and `--json`. Separate from
 # RECORD_SCHEMA because they are separate documents that will move for separate
@@ -63,6 +68,11 @@ _SCHEMA_2_DEFAULTS: dict[str, object] = {"logging_call": False}
 # written by a version with no killreason enumeration has no reason to report,
 # and a reader that sees None knows the field was absent rather than empty.
 _SCHEMA_3_DEFAULTS: dict[str, object] = {"killreason": None}
+
+# The same, for the key schema 5 added. None is the honest fill: a version
+# without stderr capture silenced the child's stderr with /dev/null, so it had
+# no evidence to write -- not an empty capture, an absent one.
+_SCHEMA_4_DEFAULTS: dict[str, object] = {"child_output_tail": None}
 
 # The whole status vocabulary. Every plaintext line begins with one of these,
 # so adding a keyword is a breaking change for anyone grepping: NO_COVERAGE
@@ -133,6 +143,15 @@ class Record(TypedDict):
     comparing two records compares this token directly. None for any status
     where no reason applies (survivors, timeouts, uncovered lines, skipped
     mutants). Added with record schema 4."""
+    child_output_tail: str | None
+    """The bounded captured tail of the child's output, both streams labelled,
+    for the verdicts where a crashed, errored or hung child left evidence
+    behind -- SUSPICIOUS, KILLED_BY_ERROR and TIMEOUT. None elsewhere, and
+    None on those statuses means the child wrote nothing rather than that
+    nothing was captured. Diagnostic evidence only: no status or killreason
+    changed with this field. Added with record schema 5; a schema-4 record
+    reads back with None, which is honest -- an older version silenced the
+    child's output."""
 
 
 def record_for(result: Result, reason: str | None = None) -> Record:
@@ -189,6 +208,11 @@ def record_for(result: Result, reason: str | None = None) -> Record:
         # The stable reason id, from the same enumeration the plaintext
         # line carries. None for any status where no reason applies.
         "killreason": result.killreason,
+        # The captured child output on the statuses that carry evidence, or
+        # None where the child wrote nothing or no evidence applies. Written
+        # on every record rather than omitted for one: the schema stays
+        # uniform, and a reader filtering records never special-cases keys.
+        "child_output_tail": result.child_output_tail,
     }
 
 
@@ -309,6 +333,7 @@ def _upgraded(record: dict[str, object]) -> Record:
         **_SCHEMA_1_DEFAULTS,
         **_SCHEMA_2_DEFAULTS,
         **_SCHEMA_3_DEFAULTS,
+        **_SCHEMA_4_DEFAULTS,
         **record,
     }
     upgraded.setdefault("schema", 1)

@@ -3411,3 +3411,49 @@ hypothesis for this register; it is an architecture proposal.
 merge (already armed), plus periodic re-profiling only after any
 architecture-level change lands. No H47+ entries until then.
 
+
+# Side-entry: #126 child stderr capture — wall-clock constraint verified, not a speed hypothesis (2026-12-20)
+
+Not a speed hypothesis: a diagnosability feature (forked children's stderr
+used to go to /dev/null, so a crashed, errored or hung mutant was
+undiagnosable) whose acceptance constraint is that it must NOT move wall
+clock and must not change a verdict. Recorded here because the repo's rule
+is that every change with a wall-clock stake carries an interleaved `make ab`
+citation, and because the mechanism has a measurable cost surface worth
+naming for the next person: two extra pipes per running child, a parent-side
+drain per reap tick (one non-blocking `os.read` per stream, an EAGAIN when
+quiet), a bounded last-N buffer per stream (8 KB), and a 2-byte length plus
+tail on evidence-carrying statuses in both warm-session framings.
+
+**Prediction, written before measuring:** indistinguishable on all three
+shapes. The drain runs inside reap loops that already sleep 2-5 ms per tick;
+a quiet pipe costs one EAGAIN; the framing extension is bytes on a pipe the
+parent was already reading, and only on the three statuses that carry
+evidence.
+
+**A/B, `make ab` (7 interleaved runs per side, bootstrap CI on the median):**
+
+| shape | `main~` baseline | candidate `b00be2f` | verdict |
+|---|---|---|---|
+| fast-tests | 0.361s [0.346, 0.373] | 0.364s [0.351, 0.365] | indistinguishable |
+| slow-tests | 0.541s [0.524, 0.552] | 0.519s [0.506, 0.539] | indistinguishable |
+| many-files | 0.675s [0.624, 0.683] | 0.677s [0.663, 0.703] | indistinguishable |
+
+Re-baselined against `main` itself (the tree the change sits on, so the
+delta is exactly this diff):
+
+| shape | `main` baseline | candidate `b00be2f` | verdict |
+|---|---|---|---|
+| fast-tests | 0.349s [0.346, 0.365] | 0.354s [0.339, 0.366] | indistinguishable |
+| slow-tests | 0.543s [0.517, 0.547] | 0.535s [0.507, 0.547] | indistinguishable |
+| many-files | 0.655s [0.638, 0.676] | 0.658s [0.649, 0.694] | indistinguishable |
+
+The prediction was right on both baselines. Verdict semantics are untouched
+by construction (capture is parent-side evidence; the grandchild's
+`_release_inherited_capture` and `_retarget_faulthandler` touch only where
+pytest's inherited capture and faulthandler dump write, never what pytest
+reports); `make check-oracle`, `check-fast-path`, `check-robustness`,
+`check-properties`, `check-cli`, `check-pytest-args`, `check-spike` and the
+new `tests/test_stderr_capture.py` (13 tests, one per guarantee) all pass on
+`b00be2f`. Static gates (mypy --strict, ruff check/format, interrogate,
+pydoclint) green.

@@ -38,7 +38,12 @@ from . import forkserver, profiling
 from .baseline import BaselineError, probe_env
 from .baseline import check as check_baseline
 from .cache import ResultCache
-from .forkserver import Job, Status, WarmSessionEvidence
+from .forkserver import (
+    _TAIL_LIMIT,  # noqa: PLC2701  # private-by-convention, shared tail bound
+    Job,
+    Status,
+    WarmSessionEvidence,
+)
 from .inmemory import install
 from .killreason import (
     ASSERTION_FAILED,
@@ -113,6 +118,20 @@ class Result:
 
     Added with record schema 4. On a schema-3 record read from an older file
     it is ``None``, because no older version could have written it."""
+    child_output_tail: str | None = None
+    """The captured tail of the child's output, on the statuses where the
+    child produced evidence a later reader would need: SUSPICIOUS, TIMEOUT and
+    KILLED_BY_ERROR. Both streams, each labelled -- pytest's own capture
+    folds a failing test's stderr into its report, which pytest writes to
+    stdout, so a stderr-only tail would be empty on exactly the verdicts a
+    reader would act on. None everywhere else, and None is honest when the
+    child wrote nothing -- this is captured evidence, never verdict input,
+    and a broken child gets the same status with or without it.
+
+    Attached only at the forkserver boundary, so every runner path (warm
+    session, warm batch, cold fork, subprocess) fills it the same way. Added
+    with record schema 5; the cache stores it, so a fully cached run's output
+    matches a cold run's."""
     """Runtime metadata, deliberately kept OUT of the JSONL record: a fully
     cached run's output must match a cold run's, and a field that
     differs by definition would defeat that check."""
@@ -242,6 +261,7 @@ def _run_forked_batch(
         # place. Falls back to cold forks if the host dies or any mutation
         # cannot be applied in place -- never silently, since an unapplied
         # mutation reports a false SURVIVED.
+        tails: list[str | None] = [None] * len(to_run)
         statuses = forkserver.run_warm_batch(
             project_dir,
             jobs_for_fork,
@@ -249,16 +269,26 @@ def _run_forked_batch(
             concurrency,
             _warm_up_args(project_dir, linemap),
             _apply_in_place,
+            child_output_tail=tails,
         )
         if statuses is None:
+            cold_tails: list[str | None] = [None] * len(to_run)
             statuses = forkserver.run_batch(
-                project_dir, jobs_for_fork, timeout, _apply_in_child, concurrency
+                project_dir,
+                jobs_for_fork,
+                timeout,
+                _apply_in_child,
+                concurrency,
+                child_output_tail=cold_tails,
             )
+            tails = cold_tails
         # Wall clock is shared across concurrent children, so per-mutant duration
         # is an average rather than a measurement. Recorded as such instead of
         # pretending to a precision forking does not allow.
         share = (time.perf_counter() - started) / len(to_run)
-        for (index, mutant, selected), status in zip(to_run, statuses, strict=True):
+        for (index, mutant, selected), status, tail in zip(
+            to_run, statuses, tails, strict=True
+        ):
             results[index] = Result(
                 mutant,
                 status,
@@ -266,6 +296,7 @@ def _run_forked_batch(
                 share,
                 nearest_test=sorted(selected)[0] if status == "SURVIVED" else None,
                 killreason=_killreason_for(status),
+                child_output_tail=tail,
             )
             if on_result is not None:
                 on_result(results[index])
@@ -281,6 +312,7 @@ def _run_forked_batch(
                         "status": result.status,
                         "tests_run": result.tests_run,
                         "nearest_test": result.nearest_test,
+                        "child_output_tail": result.child_output_tail,
                     },
                 )
 
@@ -355,6 +387,10 @@ def run_one(
                 nearest_test=hit["nearest_test"],
                 from_cache=True,
                 killreason=_killreason_for(cast(ResultStatus, hit["status"])),
+                # .get, not indexing: the cache never validates what it loads,
+                # and a record this version's bump missed is not a reason to
+                # raise.
+                child_output_tail=hit.get("child_output_tail"),
             )
 
     if not selected:
@@ -372,11 +408,13 @@ def run_one(
     else:
         started = time.perf_counter()
         if use_fork:
+            tail_box: list[str | None] = [None]
             status = forkserver.run_in_fork(
-                project_dir, mutant, selected, timeout, _apply_in_child
+                project_dir, mutant, selected, timeout, _apply_in_child, tail_box
             )
+            child_output_tail = tail_box[0]
         else:
-            status = _run_pytest(
+            status, child_output_tail = _run_pytest(
                 project_dir,
                 mutant,
                 selected,
@@ -392,6 +430,7 @@ def run_one(
             duration=time.perf_counter() - started,
             nearest_test=nearest if status == "SURVIVED" else None,
             killreason=_killreason_for(status),
+            child_output_tail=child_output_tail,
         )
 
     if cache is not None:
@@ -401,6 +440,7 @@ def run_one(
                 "status": result.status,
                 "tests_run": result.tests_run,
                 "nearest_test": result.nearest_test,
+                "child_output_tail": result.child_output_tail,
             },
         )
     return result
@@ -414,7 +454,25 @@ def _run_pytest(
     python: str,
     xdist_workers: int,
     outcomes: str | os.PathLike[str] | None = None,
-) -> Status:
+) -> tuple[Status, str | None]:
+    """Run one mutant in a fresh interpreter, as a subprocess.
+
+    Args:
+        project_dir: the project root, and pytest's cwd for this run.
+        mutant: the mutation to apply in the child.
+        selected: the tests to run for this mutant.
+        timeout: seconds before the subprocess is killed and TIMEOUT returned.
+        python: the interpreter to spawn.
+        xdist_workers: pytest-xdist workers within this mutant's run.
+        outcomes: a file for this run's per-test outcomes, or None.
+
+    Returns:
+        ``(status, child_output_tail)``, the same pair the fork paths produce:
+            the tail is the bounded captured child output, labelled per
+            stream, on the statuses that carry evidence, None elsewhere --
+            including on timeout, where the child's output may not survive the
+            kill on every platform rather than being honestly known.
+    """
     command = [
         python,
         "-m",
@@ -428,6 +486,8 @@ def _run_pytest(
         # question the same way.
         "-p",
         "moonbuggy.killreason",
+        # The same hang-dump args the fork paths pass; see the helper there.
+        *forkserver._faulthandler_timeout(timeout),
         *selected,
     ]
     if xdist_workers:
@@ -450,20 +510,60 @@ def _run_pytest(
             timeout=timeout,
             env=env,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
         # The mutant made something never terminate. Report it and carry on --
         # one hanging mutant must not take down the run.
-        return "TIMEOUT"
+        return "TIMEOUT", _child_output_tail(expired.stderr, expired.stdout)
 
+    # getattr, not attribute access: a test double standing in for CompletedProcess
+    # need not model the streams; a missing stream is simply no evidence.
+    stderr = getattr(proc, "stderr", None)
+    stdout = getattr(proc, "stdout", None)
     if proc.returncode == PYTEST_OK:
-        return "SURVIVED"
+        return "SURVIVED", None
     if proc.returncode == PYTEST_TESTS_FAILED:
-        return "KILLED"
+        return "KILLED", None
     if proc.returncode == TESTS_ERRORED:
-        return "KILLED_BY_ERROR"
+        return "KILLED_BY_ERROR", _child_output_tail(stderr, stdout)
     # pytest could not complete: collection error, internal error, usage error,
     # or nothing collected. Not a clean kill, which is what SUSPICIOUS is for.
-    return "SUSPICIOUS"
+    return "SUSPICIOUS", _child_output_tail(stderr, stdout)
+
+
+def _child_output_tail(stderr_text: object, stdout_text: object) -> str | None:
+    """The bounded child-output tail, labelled per stream, or None if empty.
+
+    The fork paths build the same shape in :meth:`moonbuggy.forkserver._ChildTaps.take`;
+    this is the subprocess path's copy of it, so a reader cannot tell which
+    runner produced a record from the tail's shape.
+
+    Args:
+        stderr_text: the child's full stderr, str or bytes, or None.
+        stdout_text: the child's full stdout, str or bytes, or None.
+
+    Returns:
+        the last `_TAIL_LIMIT` characters of each stream, each under its own
+            ``[stderr]`` / ``[stdout]`` heading, or None when the child wrote
+            nothing on either. Both are diagnostic evidence, not a protocol.
+    """
+
+    def tail_of(text: object) -> str | None:
+        if not isinstance(text, str) and not isinstance(text, bytes):
+            return None
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", errors="replace")
+        return text[-_TAIL_LIMIT:].strip() or None
+
+    err = tail_of(stderr_text)
+    out = tail_of(stdout_text)
+    if not err and not out:
+        return None
+    parts = []
+    if err:
+        parts.append("[stderr]\n" + err)
+    if out:
+        parts.append("[stdout]\n" + out)
+    return "\n".join(parts)
 
 
 def run_session(
@@ -634,7 +734,12 @@ def run_session(
 
         durations: dict[int, float] = {}
 
-        def stream(index: int, status: Status, test_seconds: float) -> None:
+        def stream(
+            index: int,
+            status: Status,
+            test_seconds: float,
+            child_output_tail: str | None,
+        ) -> None:
             # UNAPPLIED is not a result, it is a request to try again coldly.
             # Emitting it would put a status in the JSONL that no reader has a
             # meaning for.
@@ -643,14 +748,15 @@ def run_session(
                 return
             # Recorded whether or not anyone is listening, so the final
             # in-order rewrite carries the same durations the streamed partial
-            # file did. Two artifacts of the same run disagreeing about a
-            # number is the kind of small dishonesty that costs trust in the
-            # large ones.
+            # file did. The captured stderr needs no such bookkeeping here: it
+            # arrives again with the outcome, keyed by the same index.
             durations[index] = test_seconds
             if on_result is None:
                 return
             _, mutant, selected = state["plan"]["to_run"][index]
-            on_result(_result_for(mutant, status, selected, test_seconds))
+            on_result(
+                _result_for(mutant, status, selected, test_seconds, child_output_tail)
+            )
 
         mutants_began = time.perf_counter()
         outcome = forkserver.run_warm_session(
@@ -688,9 +794,17 @@ def run_session(
     # Named apart from the `jobs` parameter above (concurrency, an int): this
     # is the unpacked `WarmSessionOutcome.jobs`, the per-mutant `Job` list,
     # and the two meanings sharing one name is what mypy is objecting to here.
-    run_jobs, statuses, child_seconds, child_wall_seconds = outcome
+    run_jobs, statuses, child_seconds, child_wall_seconds, tails = outcome
     statuses = _rerun_unapplied(
-        project_dir, run_jobs, statuses, timeout, profiler, on_result, state, extra_args
+        project_dir,
+        run_jobs,
+        statuses,
+        timeout,
+        profiler,
+        on_result,
+        state,
+        extra_args,
+        tails,
     )
 
     # The mutant phase's wall clock, split between getting a process ready and
@@ -732,7 +846,7 @@ def run_session(
 
     assert "linemap" in state  # narrows the TypedDict for the return below
     linemap = state["linemap"]
-    return linemap, _assemble(mutants, state["plan"], statuses, cache, durations)
+    return linemap, _assemble(mutants, state["plan"], statuses, cache, durations, tails)
 
 
 def _rerun_unapplied(
@@ -744,6 +858,7 @@ def _rerun_unapplied(
     on_result: Callable[[Result], None] | None,
     state: RunSessionState,
     extra_args: Iterable[str] = (),
+    tails: dict[int, str | None] | None = None,
 ) -> list[Status]:
     """Run coldly whatever the warm host could not mutate in place.
 
@@ -767,6 +882,9 @@ def _rerun_unapplied(
         on_result: streamed-result callback, or None.
         state: the run's shared state, holding the plan.
         extra_args: pytest arguments every run shares.
+        tails: the outcome's index -> captured-stderr map, updated in place
+            with what the cold rerun captured, so the final results carry the
+            retry's evidence rather than the failed swap's.
 
     Returns:
         The statuses with every UNAPPLIED replaced by a real one.
@@ -778,6 +896,7 @@ def _rerun_unapplied(
     profiler.note("rerun_cold", len(retry))
     with profiler.span("cold fallback"):
         forkserver.warm_up()
+        cold_tails: list[str | None] = [None] * len(retry)
         cold = forkserver.run_batch(
             project_dir,
             [jobs[index] for index in retry],
@@ -785,14 +904,17 @@ def _rerun_unapplied(
             _apply_in_child,
             max(1, (os.cpu_count() or 2) - 1),
             extra_args,
+            child_output_tail=cold_tails,
         )
 
     statuses = list(statuses)
-    for index, status in zip(retry, cold, strict=True):
+    for index, status, tail in zip(retry, cold, cold_tails, strict=True):
         statuses[index] = status
+        if tails is not None:
+            tails[index] = tail
         if on_result is not None:
             _, mutant, selected = state["plan"]["to_run"][index]
-            on_result(_result_for(mutant, status, selected))
+            on_result(_result_for(mutant, status, selected, child_output_tail=tail))
     return statuses
 
 
@@ -819,7 +941,11 @@ def _killreason_for(status: ResultStatus, flaky: bool = False) -> KillReasonCode
 
 
 def _result_for(
-    mutant: Mutant, status: Status, selected: list[str], duration: float = 0.0
+    mutant: Mutant,
+    status: Status,
+    selected: list[str],
+    duration: float = 0.0,
+    child_output_tail: str | None = None,
 ) -> Result:
     return Result(
         mutant,
@@ -828,6 +954,7 @@ def _result_for(
         duration,
         nearest_test=sorted(selected)[0] if status == "SURVIVED" else None,
         killreason=_killreason_for(status),
+        child_output_tail=child_output_tail,
     )
 
 
@@ -892,6 +1019,7 @@ def _plan(
                     nearest_test=hit["nearest_test"],
                     from_cache=True,
                     killreason=_killreason_for(cast(ResultStatus, hit["status"])),
+                    child_output_tail=hit.get("child_output_tail"),
                 )
                 continue
 
@@ -912,14 +1040,20 @@ def _assemble(
     statuses: list[Status],
     cache: ResultCache | None,
     durations: dict[int, float] | None = None,
+    tails: dict[int, str | None] | None = None,
 ) -> list[Result]:
     durations = durations or {}
+    tails = tails or {}
     results = plan["results"]
     for job_index, ((index, mutant, selected), status) in enumerate(
         zip(plan["to_run"], statuses, strict=True)
     ):
         results[index] = _result_for(
-            mutant, status, selected, durations.get(job_index, 0.0)
+            mutant,
+            status,
+            selected,
+            durations.get(job_index, 0.0),
+            tails.get(job_index),
         )
 
     if cache is not None:
@@ -931,6 +1065,7 @@ def _assemble(
                         "status": result.status,
                         "tests_run": result.tests_run,
                         "nearest_test": result.nearest_test,
+                        "child_output_tail": result.child_output_tail,
                     },
                 )
 

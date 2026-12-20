@@ -2,8 +2,11 @@
 
 **Status:** FROZEN v1.0 (qa co-sign 2026-09-13 on PR #68); widened to **v1.1**
 by the survival-reason vocabulary (C3 Phase B —
-docs/contracts/survival-reason-v1.md), boss co-sign 2026-09-17 on PR #75
-**Version:** v1.1 (tracks `src/moonbuggy/schemas/survivor-export.v1.schema.json`)
+docs/contracts/survival-reason-v1.md), boss co-sign 2026-09-17 on PR #75;
+widened to **v1.2** additively for record schema 5 — the envelope gained
+`child_output_tail` (#126, always null on a finding record, carried verbatim
+so one parser reads results.jsonl and exports alike)
+**Version:** v1.2 (tracks `src/moonbuggy/schemas/survivor-export.v1.schema.json`)
 **Freeze date:** 2026-09-13 (v1.0); 2026-09-17 (v1.1)
 **Co-owners:** @moonbuggy-qa (vocabulary correctness, machine==human
 invariants), @moonbuggy-dx (schema, CLI, changelog)

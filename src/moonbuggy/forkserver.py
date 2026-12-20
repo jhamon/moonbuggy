@@ -114,8 +114,8 @@ class WarmSessionOutcome(NamedTuple):
     Not itself pickled -- assembled in the parent from data that already
     crossed the pipe (the evidence above, and one streamed frame per job) --
     but named for the same reason as `Job`: `run_session` destructures it
-    positionally as `jobs, statuses, child_seconds, child_wall_seconds =
-    outcome`, and those four names belong on the type, not just at the call
+    positionally as `jobs, statuses, child_seconds, child_wall_seconds, tails
+    = outcome`, and those five names belong on the type, not just at the call
     site.
     """
 
@@ -123,6 +123,10 @@ class WarmSessionOutcome(NamedTuple):
     statuses: list[Status]
     child_seconds: float
     child_wall_seconds: float
+    tails: dict[int, str | None]
+    """Job index -> captured child output, on the statuses that carry
+    evidence. Kept here as well as handed to `on_result`, so the final
+    in-order results carry the same evidence the streamed ones did."""
 
 
 def available() -> bool:
@@ -144,24 +148,211 @@ def warm_up() -> None:
     _ = pytest
 
 
+def _faulthandler_timeout(timeout: float) -> list[str]:
+    """pytest args that make a hung child dump its stack before the parent kills it.
+
+    pytest's built-in faulthandler plugin dumps every thread's traceback to the
+    real fd 2 -- OUTSIDE pytest's own capture -- when a test runs longer than
+    the given seconds. Off by default in pytest; on here, at one second less
+    than the parent's kill timeout, so a mutant that hangs has its hang
+    location in the captured tail instead of nothing at all. The dump changes
+    no exit code and no outcome: the child still hangs, the parent still kills
+    it, the status is still TIMEOUT.
+
+    Spelled as an `-o` ini override rather than a CLI flag on purpose: the ini
+    key exists in every pytest this tool runs against, while the plugin's CLI
+    flag spelling has moved between versions -- and an unrecognised argument
+    would turn every mutant run in a project into a usage-error SUSPICIOUS,
+    which is a verdict change, not a capture failure.
+
+    Args:
+        timeout: the parent's per-mutant kill timeout, in seconds.
+
+    Returns:
+        the args to append to a mutant run's pytest arguments. Empty when the
+            timeout is too small to leave the dump a chance to land.
+    """
+    seconds = int(timeout) - 1
+    if seconds < 1:
+        return []
+    return ["-o", f"faulthandler_timeout={seconds}"]
+
+
 def run_in_fork(
     project_dir: str | os.PathLike[str],
     mutant: Mutant,
     selected: Iterable[str],
     timeout: float,
     install_mutation: Callable[[Mutant], None],
+    child_output_tail: list[str | None] | None = None,
 ) -> Status:
-    """Fork, apply the mutation in the child, run its tests. Returns a status."""
+    """Fork, apply the mutation in the child, run its tests. Returns a status.
+
+    Args:
+        project_dir: project root; the child chdirs here.
+        mutant: the mutation to apply in the child.
+        selected: the tests to run for this mutant.
+        timeout: seconds before the child is called TIMEOUT.
+        install_mutation: called in the child to apply the mutation.
+        child_output_tail: a one-slot out-list, filled with the captured child
+            stderr on the statuses that carry evidence. None skips capture
+            bookkeeping; the drain still runs, since only the parent can keep
+            the pipe from ever blocking the child.
+
+    Returns:
+        the child's status, decided by its exit code.
+    """
     read_fd, write_fd = os.pipe()
+    taps = _ChildTaps()
+    out_write, err_write = taps.open()
     pid = os.fork()
 
     if pid == 0:
         os.close(read_fd)
-        _child(project_dir, mutant, selected, install_mutation, write_fd)
+        _child(
+            project_dir,
+            mutant,
+            selected,
+            install_mutation,
+            write_fd,
+            taps,
+            _faulthandler_timeout(timeout),
+        )
         # _child never returns; os._exit is called inside it.
 
     os.close(write_fd)
-    return _parent(pid, read_fd, timeout)
+    os.close(out_write)
+    os.close(err_write)
+    return _parent(pid, read_fd, taps, timeout, child_output_tail)
+
+
+def _rewire_child_streams() -> None:
+    """Bind sys.stdout/sys.stderr to fresh writers over the child's fds 1 and 2.
+
+    Called in a forked child right after `adopt_in_child`. Fresh wrappers,
+    never `sys.__stdout__`: even when that name is fd-backed it is the same
+    object the parent wrote through, and its buffer still holds the parent's
+    unwritten output -- flushing it here would land parent text in the child's
+    capture. Best-effort throughout: a rewire that fails leaves the inherited
+    objects in place, which costs evidence, never a status.
+    """
+    try:
+        # Built-in open over the raw fds. SIM115 is deliberate: these streams
+        # are never closed in-process -- they are the child's evidence channel
+        # for the rest of its life, and the child leaves via os._exit, which
+        # closes every fd regardless.
+        sys.stdout = open(  # noqa: SIM115  # evidence channel; closed by os._exit
+            1, "w", encoding="utf-8", errors="replace", closefd=False
+        )
+        sys.stderr = open(  # noqa: SIM115  # evidence channel; closed by os._exit
+            2, "w", encoding="utf-8", errors="replace", closefd=False
+        )
+    except BaseException:
+        pass
+
+
+def _retarget_faulthandler(session: object) -> None:
+    """Point pytest's faulthandler timeout dump at this child's own stderr.
+
+    pytest 9 arms the per-test dump timer inside `pytest_runtest_protocol`,
+    from the ini value on `item.config`, and writes the dump to the fd that
+    config's `pytest_configure` dup'd at startup. In a precollected
+    grandchild that configure ran in the WARM HOST, so the stored fd is a
+    dup of the host's stderr -- devnull -- and a hung test's dump lands
+    exactly where pre-#126 output went: nowhere. Re-dup this child's own fd
+    2 -- the capture tap, by the time this runs -- into the stash, so the
+    same timer dumps into the captured output instead. No exit code changes:
+    the child still hangs, the parent still kills it, the status is still
+    TIMEOUT, now with the hang's own location in the tail.
+
+    Best-effort: a retarget that fails leaves the dump going to the host's
+    fd, which costs the evidence and nothing else.
+
+    Args:
+        session: the pre-collected `Session`, whose config holds the stash.
+    """
+    try:
+        from _pytest.faulthandler import fault_handler_stderr_fd_key
+
+        stash = getattr(getattr(session, "config", None), "stash", None)
+        if stash is not None and fault_handler_stderr_fd_key in stash:
+            stash[fault_handler_stderr_fd_key] = os.dup(2)
+    except BaseException:
+        pass
+
+
+def _release_inherited_capture(config: object, session: object) -> bool:
+    """Stop the capture a warm host started on the pytest state this child runs.
+
+    Why this exists: the warm host builds the mutant `Config` (and pre-collects
+    the `Session`) with `_prepareconfig`, and `_prepareconfig` starts pytest's
+    global capture. That capture grabbed fd 1 and fd 2 in the HOST -- long
+    before this fork existed -- so in a grandchild, every suspend/resume/pop
+    cycle the run makes moves those fds back to the host's pre-capture state
+    (devnull, or another host-owned temp file), and pytest's
+    `pytest_unconfigure` writes the whole captured report out to exactly
+    that. The cold paths do not have the problem: their children run a plain
+    `pytest.main`, whose capture starts and ends inside the child, so its
+    final pop lands on the capture taps.
+
+    The fix is to replace the inherited capture with pytest's own null
+    capture (the `--capture=no` implementation): suspend and stop the
+    inherited managers so their temp files are drained and closed, then hand
+    the manager a `MultiCapture` with no streams to capture. From there,
+    pytest's per-test capture hooks degrade to no-ops (`--capture=no` is a
+    supported mode, and this IS that mode, minus the option), fd 1 and 2 are
+    never touched by pytest again, and everything the child writes -- the
+    failure report included, through the fd-backed writer pytest configured
+    -- lands in the capture taps.
+
+    Best-effort on every step: a release that fails leaves the host's capture
+    in place, the child loses its captured output exactly as it did before
+    this existed, and the verdict is decided by the same exit code it always
+    was.
+
+    Args:
+        config: the prebuilt mutant `Config` this grandchild runs under.
+        session: the pre-collected `Session`, whose own `Config` was built in
+            the host as well. Its capture manager is the innermost of the two
+            -- it captured fds the mutant config's manager had already
+            redirected -- so it is released FIRST; releasing the outer one
+            first would suspend a dup of a temp file the inner release just
+            closed.
+
+    Returns:
+        whether anything was released. The caller re-asserts the capture taps
+            only then, because a release restores fds to the host's
+            pre-capture state, which is behind the taps.
+    """
+    session_config = getattr(session, "config", None) if session is not None else None
+    released = False
+    for cfg in (session_config, config):
+        if cfg is None:
+            continue
+        try:
+            from _pytest.capture import _get_multicapture
+
+            pluginmanager = getattr(cfg, "pluginmanager", None)
+            if pluginmanager is None:
+                continue
+            capman = pluginmanager.getplugin("capturemanager")
+            if capman is None:
+                continue
+            inherited = getattr(capman, "_global_capturing", None)
+            if inherited is None:
+                continue
+            # Swap BEFORE releasing: a failure at any later step leaves the
+            # manager with a working capture rather than a half-released one,
+            # because the assignment happens only when everything succeeded.
+            null = _get_multicapture("no")
+            null.start_capturing()
+            inherited.suspend_capturing()
+            inherited.stop_capturing()
+            capman._global_capturing = null
+            released = True
+        except BaseException:
+            pass
+    return released
 
 
 def _child(
@@ -170,17 +361,28 @@ def _child(
     selected: Iterable[str],
     install_mutation: Callable[[Mutant], None],
     write_fd: int,
+    taps: "_ChildTaps",
     extra_args: Iterable[str] = (),
 ) -> None:
     code = CHILD_CRASHED
     micros = 0
     try:
+        # Capture first: even the chdir below may fail and traceback, and that
+        # traceback is exactly the evidence #126 asks to keep. The taps wire
+        # fd 1 and fd 2 to the parent's pipes.
+        taps.adopt_in_child()
+        # And point the child's own stream objects at fresh wrappers over the
+        # freshly-wired fds. The fork inherited the parent's `sys.stdout`/
+        # `sys.stderr` objects, which are not necessarily fd-backed -- under
+        # an outer pytest they are capture buffers in the parent's image,
+        # which nothing downstream can read. Even when they ARE fd-backed
+        # (sys.stdout is sys.__stdout__ in a plain parent), the inherited
+        # object still holds the parent's buffered-but-unwritten output in
+        # its buffer, and any later flush would emit that PARENT output into
+        # this child's capture pipes. Fresh wrappers over fds 1 and 2 start
+        # empty; the inherited objects are dropped, NOT flushed.
+        _rewire_child_streams()
         os.chdir(project_dir)
-        # Silence the child. Its output is not the report, and interleaving
-        # dozens of pytest runs would make the real output unreadable.
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
 
         install_mutation(mutant)
 
@@ -197,7 +399,22 @@ def _child(
         code = int(code)
     except BaseException:
         code = CHILD_CRASHED
+        # The child's own account of its crash, onto the captured stderr. The
+        # pre-#126 behaviour was silence; this prints to the pipe (never the
+        # parent's terminal, guarded by `wired`) and is evidence only.
+        if taps.wired:
+            with contextlib.suppress(BaseException):
+                import traceback
+
+                traceback.print_exc()
     finally:
+        # Flush the child's own streams into the capture pipes before the
+        # exit that skips atexit: pytest's report sits in sys.stdout's buffer
+        # here, and os._exit would drop it. Best-effort -- a flush that fails
+        # costs evidence, never a status.
+        with contextlib.suppress(BaseException):
+            sys.stdout.flush()
+            sys.stderr.flush()
         with contextlib.suppress(OSError):
             os.write(write_fd, _child_payload(code, micros))
         # os._exit, not sys.exit: skips atexit handlers and buffer flushing that
@@ -621,7 +838,7 @@ def run_warm_session(
     apply_swap: Callable[[Mutant], None],
     probe_args: list[str] | None = None,
     probes: int = 0,
-    on_result: Callable[[int, Status, float], None] | None = None,
+    on_result: Callable[[int, Status, float, str | None], None] | None = None,
     extra_args: Iterable[str] = (),
 ) -> WarmSessionOutcome | None:
     """One suite run that both builds the coverage map and warms the process.
@@ -649,8 +866,10 @@ def run_warm_session(
         apply_swap: called in each grandchild to apply its mutation.
         probe_args: pytest arguments for the extra unmutated probe runs.
         probes: how many probe runs to make.
-        on_result: called as ``(index, status, test_seconds)`` the moment each mutant
-            finishes, so a run killed mid-flight has already reported what it knew.
+        on_result: called as ``(index, status, test_seconds, child_output_tail)``
+            the moment each mutant finishes, so a run killed mid-flight has
+            already reported what it knew. `child_output_tail` is the captured
+            child output on the statuses that carry evidence, None elsewhere.
         extra_args: pytest arguments every run shares, including each mutant's.
 
     Returns:
@@ -698,6 +917,7 @@ def run_warm_session(
         jobs_write_closed = True
 
         statuses: list[Status | None] = [None] * len(jobs)
+        tails: dict[int, str | None] = {}
         child_seconds = 0.0
         child_wall_seconds = 0.0
         done = 0
@@ -710,16 +930,32 @@ def run_warm_session(
             status = _STATUS_BY_CODE.get(frame[4], "SUSPICIOUS")
             test_seconds = int.from_bytes(frame[5:9], "big") / 1_000_000
             child_wall = int.from_bytes(frame[9:13], "big") / 1_000_000
+            try:
+                tail_len = int.from_bytes(_read_exactly(status_read, 2), "big")
+                tail = (
+                    _read_exactly(status_read, tail_len).decode(
+                        "utf-8", errors="replace"
+                    )
+                    if tail_len
+                    else None
+                )
+            except EOFError:
+                return None
             statuses[index] = status
+            tails[index] = tail
             child_seconds += test_seconds
             child_wall_seconds += child_wall
             done += 1
             if on_result is not None:
-                on_result(index, status, test_seconds)
+                on_result(index, status, test_seconds, tail)
         # Every index in range(len(jobs)) was assigned exactly once by the loop
         # above, so no `None` placeholder survives -- safe to narrow the type.
         return WarmSessionOutcome(
-            jobs, cast("list[Status]", statuses), child_seconds, child_wall_seconds
+            jobs,
+            cast("list[Status]", statuses),
+            child_seconds,
+            child_wall_seconds,
+            tails,
         )
     finally:
         if not jobs_write_closed:
@@ -805,7 +1041,9 @@ def _warm_session_host(
         # the map's tests are the coverage contexts unioned with exactly these
         # outcomes, so this is a superset of anything selection can ask for,
         # which is the property the collection step depends on.
-        mutant_config = prebuild_mutant_config(extra_args)
+        mutant_config = prebuild_mutant_config(
+            (*extra_args, *_faulthandler_timeout(timeout))
+        )
         mutant_session = (
             None
             if mutant_config is None
@@ -816,7 +1054,7 @@ def _warm_session_host(
                     for node in runs[0]
                     if "::" in node and not node.endswith("::<collection>")
                 ),
-                extra_args,
+                (*extra_args, *_faulthandler_timeout(timeout)),
             )
         )
 
@@ -846,14 +1084,29 @@ def _warm_session_host(
         _freeze_heap()
 
         def emit(
-            index: int, status: Status, test_seconds: float, child_wall: float
+            index: int,
+            status: Status,
+            test_seconds: float,
+            child_wall: float,
+            child_output_tail: str | None,
         ) -> None:
-            os.write(
+            # One streamed result: the 13-byte frame the parent reads, then a
+            # 2-byte tail length and the tail itself. Empty for the statuses
+            # that carry no evidence, and never None inside the frame --
+            # absence is spelled with a zero length, so framing stays uniform.
+            encoded = (
+                child_output_tail.encode("utf-8")
+                if child_output_tail is not None and status in _TAIL_STATUSES
+                else b""
+            )
+            _write_all(
                 status_write,
                 index.to_bytes(4, "big")
                 + bytes([_CODE_BY_STATUS[status]])
                 + _micros(test_seconds)
-                + _micros(child_wall),
+                + _micros(child_wall)
+                + len(encoded).to_bytes(2, "big")
+                + encoded,
             )
 
         _fork_grandchildren(
@@ -862,7 +1115,7 @@ def _warm_session_host(
             concurrency,
             apply_swap,
             emit,
-            extra_args,
+            (*extra_args, *_faulthandler_timeout(timeout)),
             mutant_config,
             mutant_session,
         )
@@ -1002,6 +1255,45 @@ def _read_exactly(fd: int, size: int) -> bytes:
     return chunks
 
 
+# One batched reply record from the warm host: a 1-byte status code, a 2-byte
+# stderr-tail length, and that many bytes of tail. Same content as a streamed
+# frame, minus what the batched caller does not read; the parent parses these
+# out of one growing buffer because a partial record can arrive at any chunk
+# boundary.
+_RECORD_HEADER_SIZE = 3
+
+
+def _parse_status_records(
+    buf: bytearray, statuses: list[Status | None], tails: list[str | None]
+) -> None:
+    """Pop whole status records off the front of the warm host's reply buffer.
+
+    Args:
+        buf: the bytes read so far, consumed in place.
+        statuses: appended to in arrival order, which is job order -- the host
+            writes one record per job, sequentially.
+        tails: an out-list sized like the jobs, filled by the same index as
+            the statuses are appended to.
+    """
+    offset = 0
+    while len(buf) - offset >= _RECORD_HEADER_SIZE:
+        tail_len = int.from_bytes(buf[offset + 1 : offset + 3], "big")
+        end = offset + _RECORD_HEADER_SIZE + tail_len
+        if len(buf) < end:
+            break
+        statuses.append(_STATUS_BY_CODE.get(buf[offset], "SUSPICIOUS"))
+        tails[len(statuses) - 1] = (
+            bytes(buf[offset + _RECORD_HEADER_SIZE : end]).decode(
+                "utf-8", errors="replace"
+            )
+            if tail_len
+            else None
+        )
+        offset = end
+    if offset:
+        del buf[:offset]
+
+
 def run_warm_batch(
     project_dir: str | os.PathLike[str],
     jobs: list[Job],
@@ -1009,6 +1301,7 @@ def run_warm_batch(
     concurrency: int,
     warm_args: list[str],
     apply_swap: Callable[[Mutant], None],
+    child_output_tail: list[str | None] | None = None,
 ) -> list[Status] | None:
     """Run mutants from a process that has already imported the test suite.
 
@@ -1024,6 +1317,23 @@ def run_warm_batch(
     The warm host is a child, never the parent: it imports the whole project,
     and the parent has to stay clean so the import-hook fallback path still
     works for anything codeswap cannot handle.
+
+    Args:
+        project_dir: the project root; the host chdirs here.
+        jobs: the ``(mutant, selected_tests)`` pairs to run.
+        timeout: seconds before one grandchild is called TIMEOUT.
+        concurrency: how many grandchildren run at once.
+        warm_args: pytest arguments for the host's priming run.
+        apply_swap: called in each grandchild to apply its mutation.
+        child_output_tail: an out-list sized like the jobs, filled with the captured
+            child stderr on the statuses that carry evidence. None skips the
+            bookkeeping; the host still drains, for the same reason as every
+            parent here.
+
+    Returns:
+        the statuses in job order, or None when the host could not complete --
+            so the caller falls back to the cold path rather than reporting
+            results it did not produce.
     """
     read_fd, write_fd = os.pipe()
     pid = os.fork()
@@ -1036,13 +1346,16 @@ def run_warm_batch(
 
     os.close(write_fd)
     deadline = time.monotonic() + timeout * max(1, len(jobs))
-    collected = b""
+    statuses: list[Status | None] = []
+    tails: list[str | None] = [None] * len(jobs)
+    buf = bytearray()
     try:
-        while len(collected) < len(jobs):
-            chunk = os.read(read_fd, len(jobs) - len(collected))
+        while len(statuses) < len(jobs):
+            chunk = os.read(read_fd, 65536)
             if not chunk:
                 break
-            collected += chunk
+            buf += chunk
+            _parse_status_records(buf, statuses, tails)
             if time.monotonic() > deadline:
                 break
         with contextlib.suppress(ChildProcessError):
@@ -1050,9 +1363,11 @@ def run_warm_batch(
     finally:
         os.close(read_fd)
 
-    if len(collected) < len(jobs):
+    if len(statuses) < len(jobs):
         return None  # Warm host died; caller falls back to the cold path.
-    return [_STATUS_BY_CODE.get(code, "SUSPICIOUS") for code in collected]
+    if child_output_tail is not None:
+        child_output_tail[:] = tails
+    return [cast(Status, status) for status in statuses]
 
 
 _STATUS_BY_CODE: dict[int, Status] = {
@@ -1108,8 +1423,23 @@ def _warm_host(
         index_modules()
         _freeze_heap()
 
-        statuses = _fork_grandchildren(jobs, timeout, concurrency, apply_swap)
-        os.write(write_fd, bytes(_CODE_BY_STATUS[s] for s in statuses))
+        tails: list[str | None] = [None] * len(jobs)
+        statuses = _fork_grandchildren(
+            jobs,
+            timeout,
+            concurrency,
+            apply_swap,
+            extra_args=_faulthandler_timeout(timeout),
+            tails=tails,
+        )
+        for status, tail in zip(statuses, tails, strict=True):
+            encoded = (tail or "").encode("utf-8")
+            _write_all(
+                write_fd,
+                bytes([_CODE_BY_STATUS[status]])
+                + len(encoded).to_bytes(2, "big")
+                + encoded,
+            )
     except BaseException:
         pass
     finally:
@@ -1174,10 +1504,11 @@ def _fork_grandchildren(
     timeout: float,
     concurrency: int,
     apply_swap: Callable[[Mutant], None],
-    emit: Callable[[int, Status, float, float], None] | None = None,
+    emit: Callable[[int, Status, float, float, str | None], None] | None = None,
     extra_args: Iterable[str] = (),
     config: object | None = None,
     session: object | None = None,
+    tails: list[str | None] | None = None,
 ) -> list[Status]:
     """Fork one grandchild per job, at most `concurrency` at a time.
 
@@ -1186,10 +1517,12 @@ def _fork_grandchildren(
         timeout: seconds before one grandchild is called TIMEOUT.
         concurrency: how many grandchildren run at once.
         apply_swap: called in each grandchild to apply its mutation.
-        emit: if given, called as ``(index, status, test_seconds, child_wall)`` as each
-            grandchild is reaped, so results can be streamed rather than
-            batched at the end. `child_wall` is measured here rather than in
-            the child, because it has to include the fork itself.
+        emit: if given, called as ``(index, status, test_seconds, child_wall,
+            child_output_tail)`` as each grandchild is reaped, so results can be
+            streamed rather than batched at the end. `child_wall` is measured
+            here rather than in the child, because it has to include the fork
+            itself; `child_output_tail` is the captured stderr on the statuses that
+            carry evidence, None elsewhere.
         extra_args: pytest arguments every grandchild's run shares.
         config: a pytest `Config` built once in the caller, for each grandchild
             to run its own copy of. None means build one per grandchild, the
@@ -1197,6 +1530,12 @@ def _fork_grandchildren(
         session: a `Session` whose collection was performed once in the caller,
             for each grandchild to filter to its own node ids. None means
             collect per grandchild. See :func:`precollect`.
+        tails: an out-list sized like the returned statuses, filled with the
+            captured stderr on the statuses that carry evidence. Used by the
+            batched caller (:func:`_warm_host`); the streaming one gets the
+            same data through `emit` instead. None skips that bookkeeping --
+            the drain still runs, since only the parent can keep the capture
+            pipe from blocking the child.
 
     Returns:
         the statuses, in job order. Dispatch order is cheap operators first
@@ -1214,55 +1553,78 @@ def _fork_grandchildren(
         (index, jobs[index])
         for index in _cheap_first_order(jobs, _operator_dispatch_rank())
     ]
-    running: dict[int, tuple[int, int, float, float]] = {}
+    running: dict[int, tuple[int, int, float, float, _ChildTaps]] = {}
 
     while pending or running:
         while pending and len(running) < concurrency:
             index, (mutant, selected) = pending.pop(0)
             read_fd, write_fd = os.pipe()
+            taps = _ChildTaps()
+            out_write, err_write = taps.open()
             if diag_enabled:
                 os.environ["MOONBUGGY_DIAG_FORK_AT"] = repr(time.perf_counter())
             pid = os.fork()
             if pid == 0:
                 os.close(read_fd)
                 _grandchild(
-                    mutant, selected, apply_swap, write_fd, extra_args, config, session
+                    mutant,
+                    selected,
+                    apply_swap,
+                    write_fd,
+                    taps,
+                    extra_args,
+                    config,
+                    session,
                 )
             os.close(write_fd)
+            os.close(out_write)
+            os.close(err_write)
             running[pid] = (
                 index,
                 read_fd,
                 time.monotonic() + timeout,
                 time.monotonic(),
+                taps,
             )
 
-        for pid, (index, read_fd, deadline, forked_at) in list(running.items()):
+        for pid, (index, read_fd, deadline, forked_at, taps) in list(running.items()):
             try:
                 waited, _ = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
                 waited = pid
             if waited == pid:
-                statuses[index], test_seconds = _status_from(read_fd)
+                status, test_seconds = _status_from(read_fd)
+                tail = taps.take() if status in _TAIL_STATUSES else None
+                statuses[index] = status
+                if tails is not None:
+                    tails[index] = tail
+                os.close(read_fd)
+                del running[pid]
+                if emit is not None:
+                    emit(
+                        index, status, test_seconds, time.monotonic() - forked_at, tail
+                    )
+            elif time.monotonic() > deadline:
+                _kill(pid)
+                # Evidence written before the kill is still in the pipes.
+                tail = taps.take()
+                statuses[index] = "TIMEOUT"
+                if tails is not None:
+                    tails[index] = tail
                 os.close(read_fd)
                 del running[pid]
                 if emit is not None:
                     emit(
                         index,
-                        # statuses[index] was just assigned above, on this
-                        # same line's left side -- never None here.
-                        cast(Status, statuses[index]),
-                        test_seconds,
+                        "TIMEOUT",
+                        float(timeout),
                         time.monotonic() - forked_at,
+                        tail,
                     )
-            elif time.monotonic() > deadline:
-                _kill(pid)
-                statuses[index] = "TIMEOUT"
-                os.close(read_fd)
-                del running[pid]
-                if emit is not None:
-                    emit(index, "TIMEOUT", float(timeout), time.monotonic() - forked_at)
 
         if running:
+            for _, (_, _, _, _, taps) in running.items():
+                taps.drain()
             time.sleep(0.002)
 
     # Every index in range(len(jobs)) is assigned exactly once, above, before
@@ -1279,6 +1641,7 @@ def _grandchild(
     selected: Iterable[str],
     apply_swap: Callable[[Mutant], None],
     write_fd: int,
+    taps: "_ChildTaps",
     extra_args: Iterable[str] = (),
     config: object | None = None,
     session: object | None = None,
@@ -1288,6 +1651,24 @@ def _grandchild(
     diag_fork_at = float(os.environ.get("MOONBUGGY_DIAG_FORK_AT", 0.0) or 0.0)
     entered = swapped = imported = tested = time.perf_counter()
     try:
+        # Capture first: a swap that fails tracebacks on stderr, and that
+        # traceback is exactly the evidence #126 asks to keep. The taps wire
+        # fd 1 and fd 2 to the warm host's pipes.
+        taps.adopt_in_child()
+        # Same rewire _child does: fresh fd-wrappers, so the warm host's
+        # buffered-but-unwritten output can never be flushed into this
+        # grandchild's capture by pytest's own startup or the exit flush.
+        _rewire_child_streams()
+        if (config is not None or session is not None) and _release_inherited_capture(
+            config, session
+        ):
+            # The host's prebuilt/precollected pytest objects carried capture
+            # managers that hold fd 1 and 2 -- captured in the HOST, so every
+            # suspend/resume/pop they make from here drags this child's fds
+            # back to the host's pre-fork state and the run's output pops out
+            # to it, unrecorded. They are now pytest's null capture; put the
+            # taps back over the fds the release left.
+            taps.reassert_in_child()
         try:
             apply_swap(mutant)
         except BaseException:
@@ -1313,6 +1694,11 @@ def _grandchild(
         elif session is None:
             code = int(_run_prebuilt(config, selected))
         else:
+            # pytest's per-test faulthandler timer writes to the fd the
+            # session's config dup'd at configure time -- in the warm host,
+            # i.e. its devnull. Point it at this child's fd 2 (the capture
+            # tap), so a hung test's dump lands in the captured output.
+            _retarget_faulthandler(session)
             code = int(_run_precollected(config, session, selected))
         # Measured inside the child so the parent can separate the cost of
         # running the tests from the cost of getting a process ready to run
@@ -1325,7 +1711,31 @@ def _grandchild(
     except BaseException:
         if code != COULD_NOT_APPLY:
             code = CHILD_CRASHED
+        # The grandchild's own account of its crash, onto the captured stderr.
+        # Pre-#126 this was silence; it prints to the pipe (never the host's
+        # terminal, guarded by `wired`) and is evidence only. The UNAPPLIED
+        # case is retried coldly and carries no tail, so its traceback is
+        # deliberately not printed.
+        if code != COULD_NOT_APPLY and taps.wired:
+            with contextlib.suppress(BaseException):
+                import traceback
+
+                traceback.print_exc()
     finally:
+        # Flush the streams before the exit that skips atexit: pytest's report
+        # -- which a failing test's captured stderr folds into -- sits in a
+        # stream buffer here, and os._exit would drop it. Both the fresh
+        # wrappers _rewire_child_streams installed and the inherited objects a
+        # prebuilt config's terminal writer may still write through.
+        with contextlib.suppress(BaseException):
+            sys.stdout.flush()
+            sys.stderr.flush()
+            for stream in (sys.__stdout__, sys.__stderr__):
+                # Both are None when nothing is bound to them; flushing one
+                # that is is what pushes pytest's terminal-writer output into
+                # the capture pipes before os._exit drops it.
+                if stream is not None:
+                    stream.flush()
         with contextlib.suppress(OSError):
             os.write(write_fd, _child_payload(code, micros))
             if diag_fork_at:
@@ -1421,6 +1831,7 @@ def run_batch(
     install_mutation: Callable[[Mutant], None],
     concurrency: int,
     extra_args: Iterable[str] = (),
+    child_output_tail: list[str | None] | None = None,
 ) -> list[Status]:
     """Run many mutants concurrently, one forked child each.
 
@@ -1429,17 +1840,35 @@ def run_batch(
     they parallelise with no coordination at all. Serial forking left most of
     the machine idle.
 
-    Returns statuses in the order the jobs were given, regardless of the order
-    children finish.
+    Args:
+        project_dir: the project root; each child chdirs here.
+        jobs: the ``(mutant, selected_tests)`` pairs to run.
+        timeout: seconds before one child is called TIMEOUT.
+        install_mutation: called in each child to apply its mutation.
+        concurrency: how many children run at once.
+        extra_args: pytest arguments every child's run shares.
+        child_output_tail: an out-list sized like the returned statuses, filled with
+            the captured child output on the statuses that carry evidence
+            (None elsewhere). None skips capture bookkeeping; the drain still
+            runs, since only the parent can keep the pipe from blocking the
+            child.
+
+    Returns:
+        the statuses in the order the jobs were given, regardless of the order
+            children finish.
     """
     statuses: list[Status | None] = [None] * len(jobs)
     pending = list(enumerate(jobs))
-    running: dict[int, tuple[int, int, float]] = {}
+    running: dict[int, tuple[int, int, float, _ChildTaps]] = {}
+    # The same hang-dump args every child here gets; see the helper.
+    mutant_extra_args = (*extra_args, *_faulthandler_timeout(timeout))
 
     while pending or running:
         while pending and len(running) < concurrency:
             index, (mutant, selected) = pending.pop(0)
             read_fd, write_fd = os.pipe()
+            taps = _ChildTaps()
+            out_write, err_write = taps.open()
             pid = os.fork()
             if pid == 0:
                 os.close(read_fd)
@@ -1449,27 +1878,40 @@ def run_batch(
                     selected,
                     install_mutation,
                     write_fd,
-                    extra_args,
+                    taps,
+                    mutant_extra_args,
                 )
             os.close(write_fd)
-            running[pid] = (index, read_fd, time.monotonic() + timeout)
+            os.close(out_write)
+            os.close(err_write)
+            running[pid] = (index, read_fd, time.monotonic() + timeout, taps)
 
-        for pid, (index, read_fd, deadline) in list(running.items()):
+        for pid, (index, read_fd, deadline, taps) in list(running.items()):
             try:
                 waited, _ = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
                 waited = pid
             if waited == pid:
-                statuses[index], _ = _status_from(read_fd)
+                status, _ = _status_from(read_fd)
+                statuses[index] = status
+                if child_output_tail is not None:
+                    child_output_tail[index] = (
+                        taps.take() if status in _TAIL_STATUSES else None
+                    )
                 os.close(read_fd)
                 del running[pid]
             elif time.monotonic() > deadline:
                 _kill(pid)
                 statuses[index] = "TIMEOUT"
+                if child_output_tail is not None:
+                    # Evidence written before the kill is still in the pipes.
+                    child_output_tail[index] = taps.take()
                 os.close(read_fd)
                 del running[pid]
 
         if running and pending is not None:
+            for _, (_, _, _, taps) in running.items():
+                taps.drain()
             time.sleep(0.002)
 
     # Every index in range(len(jobs)) is assigned exactly once, above, before
@@ -1477,17 +1919,33 @@ def run_batch(
     return cast("list[Status]", statuses)
 
 
-def _parent(pid: int, read_fd: int, timeout: float) -> Status:
+def _parent(
+    pid: int,
+    read_fd: int,
+    taps: "_ChildTaps",
+    timeout: float,
+    child_output_tail: list[str | None] | None,
+) -> Status:
     deadline = time.monotonic() + timeout
     try:
         while True:
             waited, raw_status = os.waitpid(pid, os.WNOHANG)
             if waited == pid:
                 status, _ = _status_from(read_fd)
+                if child_output_tail is not None:
+                    child_output_tail[0] = (
+                        taps.take() if status in _TAIL_STATUSES else None
+                    )
                 return status
             if time.monotonic() > deadline:
                 _kill(pid)
+                # Evidence written before the kill is still in the pipes:
+                # take() drains them before reading EOF, so a hang keeps its
+                # last words.
+                if child_output_tail is not None:
+                    child_output_tail[0] = taps.take()
                 return "TIMEOUT"
+            taps.drain()
             time.sleep(0.005)
     finally:
         os.close(read_fd)
@@ -1519,6 +1977,271 @@ def _status_from(read_fd: int) -> tuple[Status, float]:
     if code == COULD_NOT_APPLY:
         return "UNAPPLIED", seconds
     return "SUSPICIOUS", seconds
+
+
+# ── Child output capture ────────────────────────────────────────────────────
+# Issue #126: a child's stderr used to be silenced with /dev/null, so a crashed
+# or hung mutant was undiagnosable after the fact. Every forked child now gets
+# BOTH fds 1 and 2 pointed at pipes the PARENT holds, and the parent's reap
+# loop -- the one it is already running -- drains them into bounded buffers.
+#
+# The pipe (not a temp file, not an in-child buffer) is the load-bearing
+# choice: a temp file is unreachable after a timeout kill (the fd lived in the
+# child), and an in-child buffer dies with the child. The pipe keeps whatever
+# was written in the kernel buffer, which the parent can read after reaping.
+# Because the parent drains continuously, a child cannot block on a full pipe
+# -- so capture changes no verdict, only adds evidence.
+#
+# Both streams, and why stdout is not a bonus: pytest's own capture points the
+# TEST's fds at its private temp files while a test runs, and a mutant that
+# fails a test has its stderr folded into pytest's report -- which pytest then
+# writes to stdout. A stderr-only pipe would come back empty on exactly the
+# verdicts (#126's SUSPICIOUS and KILLED_BY_ERROR) whose evidence pytest
+# captured out of reach. So the tail carries both, each labelled, each bounded.
+#
+# The buffer keeps the LAST `_TAIL_LIMIT` bytes per stream per child. The
+# bounds hold for any suite size: one pair of buffers per running child (never
+# more than the concurrency limit at once) and one tail per finished mutant,
+# and tails are transported only for statuses a reader would act on.
+#
+# 8192 rather than something tiny because the tail must be able to hold a
+# whole pytest-faulthandler stack dump -- a hung child's hang location is
+# the FIRST frames of the dump, and a last-N buffer that starts mid-dump
+# cuts exactly those. A dump is frames x ~90 bytes; one pytest run stacks
+# about forty of them. The worst case is a suite where every mutant crashes
+# or hangs: one combined tail per result (16 KB) held for the run -- 160 MB
+# of evidence on a 10k-mutant project, bounded, and only on statuses a
+# reader would act on.
+_TAIL_STATUSES = frozenset(("SUSPICIOUS", "TIMEOUT", "KILLED_BY_ERROR"))
+_TAIL_LIMIT = 8192
+_STDERR_READ_CHUNK = 8192
+_STDERR_TAIL_LIMIT = _TAIL_LIMIT  # runner's subprocess path shares the bound
+
+
+class _ChildTap:
+    """A bounded last-N capture of one forked child's output stream.
+
+    One instance per stream per running child, owned by the parent. The
+    child's fd is dup2'd onto the pipe's write end; the parent drains the read
+    end from its reap loop and keeps only the last `_TAIL_LIMIT` bytes.
+    Capture is strictly evidence: every operation is best-effort and nothing
+    here can fail a run, raise in the parent, or change a status.
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._read_fd: int | None = None
+        self._write_fd: int | None = None
+        # Child-side only: which fd this stream took over, and the pipe write
+        # end it is served by (kept open, closed by os._exit). The parent's
+        # copy of this object never touches either -- it only ever reads.
+        self._target_fd: int | None = None
+        self._child_write_fd: int | None = None
+
+    def open(self) -> int:
+        """Create the capture pipe and make its read end non-blocking.
+
+        Returns:
+            the write end, for the child branch to dup2 onto its fd. The
+                parent closes its copy immediately after the fork, so no later
+                child inherits it and every child's EOF arrives on schedule.
+        """
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(read_fd, False)
+        self._read_fd = read_fd
+        self._write_fd = write_fd
+        return write_fd
+
+    def adopt_in_child(self, target_fd: int) -> None:
+        """Child side: dup2 the capture pipe onto `target_fd`.
+
+        Runs in the child's own address space, on the copy of this object the
+        fork inherited. Best-effort on every call: a capture that could not be
+        wired leaves the child's fd wherever it was rather than failing the
+        run. Closing the read end here is what lets the parent's drain see EOF
+        promptly once the child exits.
+
+        Args:
+            target_fd: the child fd (1 or 2) this stream takes over.
+        """
+        if self._read_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self._read_fd)
+            self._read_fd = None
+        write_fd = self._write_fd
+        if write_fd is not None:
+            # The write end stays open and is remembered: `_release_inherited_
+            # capture` below restores pytest's inherited fd state, which is
+            # behind the taps, and `reassert` points this fd back here. An
+            # extra open copy of the write end cannot delay the parent's EOF:
+            # os._exit closes every fd the child holds.
+            with contextlib.suppress(OSError):
+                os.dup2(write_fd, target_fd)
+                self._write_fd = None
+                self._target_fd = target_fd
+                self._child_write_fd = write_fd
+
+    def reassert(self) -> None:
+        """Child side, after the inherited capture was released.
+
+        `_release_inherited_capture` suspends the capture managers the warm
+        host built, and a suspend dup2's each manager's saved fd back over its
+        target -- the host's own devnull or temp files, behind the taps. This
+        puts the tap back, and `_ChildTaps.reassert_in_child` rewires the
+        stream objects over the result. Best-effort: a reassert that fails
+        leaves the child writing wherever the release left it, which costs
+        evidence, never a status.
+        """
+        target_fd = self._target_fd
+        write_fd = self._child_write_fd
+        if target_fd is None or write_fd is None:
+            return
+        with contextlib.suppress(OSError):
+            os.dup2(write_fd, target_fd)
+
+    @property
+    def wired(self) -> bool:
+        """Whether the child-side dup2 happened. A crash traceback printed to
+        this stream is captured only if it did; before that, printing would
+        leak to the parent's terminal, so callers keep the child silent."""
+        return self._write_fd is None
+
+    def drain(self) -> None:
+        """Move whatever arrived into the bounded buffer. Never blocks.
+
+        Safe to call from the reap loop every tick: a quiet pipe costs one
+        EAGAIN, a closed one one EOF, and an OSError is swallowed as a capture
+        failure, never as a run failure. Keeps only the tail, so a child that
+        floods its output cannot grow the parent's memory.
+        """
+        fd = self._read_fd
+        if fd is None:
+            return
+        try:
+            while True:
+                chunk = os.read(fd, _STDERR_READ_CHUNK)
+                if not chunk:
+                    break  # EOF: child gone; later drains stay cheap.
+                self._buf += chunk
+                del self._buf[: max(len(self._buf) - _TAIL_LIMIT, 0)]
+        except BlockingIOError:
+            pass
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            self._read_fd = None
+
+    def take(self) -> str | None:
+        """The captured tail, drained and decoded, then discarded.
+
+        Returns:
+            the last `_TAIL_LIMIT` bytes of the stream, decoded leniently (a
+                replacement character at a truncation boundary is honest for
+                diagnostic evidence), or None when the child wrote nothing.
+                After this the tap is spent: the buffer is cleared, so a second
+                take cannot replay what the first already delivered.
+        """
+        if self._read_fd is not None:
+            self.drain()
+            with contextlib.suppress(OSError):
+                os.close(self._read_fd)
+            self._read_fd = None
+        if not self._buf:
+            return None
+        text = self._buf[-_TAIL_LIMIT:].decode("utf-8", errors="replace")
+        self._buf.clear()
+        return text.strip() or None
+
+
+class _ChildTaps:
+    """Both of one forked child's output streams, captured and combined.
+
+    The pair a parent holds per running child: stdout (fd 1 -- pytest's
+    report, which is where a failing test's captured stderr lands) and stderr
+    (fd 2 -- everything the child wrote outside pytest's own capture). One
+    object per child keeps every fork call site shaped like it was before
+    #126: one capture object, one adopt call, one take.
+    """
+
+    def __init__(self) -> None:
+        self.out = _ChildTap()
+        self.err = _ChildTap()
+        self.wired = False
+
+    def open(self) -> tuple[int, int]:
+        """Create both capture pipes.
+
+        Returns:
+            ``(stdout write end, stderr write end)``, for the child branch to
+                dup2 onto fds 1 and 2. The parent closes both copies right
+                after the fork.
+        """
+        return self.out.open(), self.err.open()
+
+    def adopt_in_child(self) -> None:
+        """Child side: wire fd 1 and fd 2 to the capture pipes.
+
+        Best-effort on every call: a capture that could not be wired leaves
+        the child's fds wherever they were rather than failing the run.
+        """
+        self.out.adopt_in_child(1)
+        self.err.adopt_in_child(2)
+        self.wired = self.out.wired or self.err.wired
+
+    def drain(self) -> None:
+        """Drain both streams. Never blocks; see `_ChildTap.drain`."""
+        self.out.drain()
+        self.err.drain()
+
+    def reassert_in_child(self) -> None:
+        """Child side: put fd 1 and 2 back on the taps after a release.
+
+        Runs right after `_release_inherited_capture`, whose suspend side
+        effect is restoring the warm host's own fd state over the taps. The
+        stream objects are rewired too, because a released manager's suspend
+        is exactly the moment the fresh wrappers from `_rewire_child_streams`
+        became wrappers over the WRONG fd.
+        """
+        self.out.reassert()
+        self.err.reassert()
+        _rewire_child_streams()
+
+    def take(self) -> str | None:
+        """Both captured tails, drained, decoded, labelled, then discarded.
+
+        Returns:
+            the captured output with each non-empty stream under its own
+                ``[stdout]`` / ``[stderr]`` heading, so a reader knows which
+                channel of the child said what -- or None when the child wrote
+                nothing on either. After this the taps are spent.
+        """
+        out = self.out.take()
+        err = self.err.take()
+        if not out and not err:
+            return None
+        parts = []
+        if err:
+            parts.append("[stderr]\n" + err)
+        if out:
+            parts.append("[stdout]\n" + out)
+        return "\n".join(parts)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    """Write every byte, so a full pipe cannot silently truncate a frame.
+
+    Frames carrying a stderr tail are no longer single atomic writes, and a
+    partial write would desynchronise the parent's framing. A blocking fd
+    resumes where the last write stopped; the reader is always draining, so
+    this terminates.
+
+    Args:
+        fd: the pipe to write to.
+        payload: the bytes to write in full.
+    """
+    view = memoryview(payload)
+    while view:
+        view = view[os.write(fd, view) :]
 
 
 def _kill(pid: int) -> None:

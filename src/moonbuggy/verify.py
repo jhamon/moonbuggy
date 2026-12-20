@@ -699,6 +699,7 @@ def verify(
                         "status": result.status,
                         "tests_run": result.tests_run,
                         "nearest_test": result.nearest_test,
+                        "child_output_tail": result.child_output_tail,
                     },
                 )
             return verification
