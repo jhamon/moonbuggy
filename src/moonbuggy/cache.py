@@ -88,7 +88,12 @@ from .mutant import Mutant
 #    computed without either, so it would serve a stale verdict the moment a
 #    fixture or an imported helper changed. Both are new inputs to the digest,
 #    so every old entry must be ignored rather than misread.
-CACHE_VERSION = 6
+# 7: records carry the captured child output (`child_output_tail`). A v6 entry
+#    cannot, so replaying it under v7 would make a fully cached run's records
+#    disagree with a cold run's on exactly the evidence this field exists to
+#    preserve. The whole cache is version-checked, so the bump costs one cold
+#    run and no correctness.
+CACHE_VERSION = 7
 
 
 def run_fingerprint(
@@ -157,11 +162,18 @@ def run_fingerprint(
 
 
 class CacheRecord(TypedDict):
-    """One mutant's stored outcome, as read back by `runner.run_one`."""
+    """One mutant's stored outcome, as read back by `runner.run_one`.
+
+    Every key is written by every `cache.put` call site in `runner`, so a v7
+    entry is total. `child_output_tail` is the captured child output on the statuses
+    that carry evidence -- stored so a fully cached run's records match a cold
+    run's, and None elsewhere.
+    """
 
     status: str
     tests_run: int
     nearest_test: str | None
+    child_output_tail: str | None
 
 
 class ResultCache:

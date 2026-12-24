@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://moonbuggy.dev/schemas/survivor-export.v1.schema.json",
   "title": "moonbuggy survivor-export record (C3 Phase A findings feed)",
-  "description": "One machine-readable finding record exported from a moonbuggy run: a single JSON object per line, one line per SURVIVED or NO_COVERAGE mutant. Each line reuses the record-schema-4 JSONL envelope verbatim (the same field set results.jsonl carries, including original/mutated/diff/nearest_test and killreason) under a survivor-export version pin, so a reader with one line can reconstruct the mutant and re-inject it via `moonbuggy run <id>`. A change that adds, renames, or re-types a key raises the schema version rather than silently shifting the contract. `survival_reason` carries the closed survival-reason token derived from the record's own fields per docs/contracts/survival-reason-v1.md (v1.0 -> v1.1 additive widening, boss co-signed on PR #75): accepted_equivalent, logging_noise, no_coverage, or covered_unasserted; null means not yet classified -- no token outside the vocabulary may be invented. Adding, renaming, or removing a token is a version bump of this schema and of that vocabulary contract.",
+  "description": "One machine-readable finding record exported from a moonbuggy run: a single JSON object per line, one line per SURVIVED or NO_COVERAGE mutant. Each line reuses the record-schema-5 JSONL envelope verbatim (the same field set results.jsonl carries, including original/mutated/diff/nearest_test and killreason) under a survivor-export version pin, so a reader with one line can reconstruct the mutant and re-inject it via `moonbuggy run <id>`. A change that adds, renames, or re-types a key raises the schema version rather than silently shifting the contract. `survival_reason` carries the closed survival-reason token derived from the record's own fields per docs/contracts/survival-reason-v1.md (v1.0 -> v1.1 additive widening, boss co-signed on PR #75): accepted_equivalent, logging_noise, no_coverage, or covered_unasserted; null means not yet classified -- no token outside the vocabulary may be invented. Adding, renaming, or removing a token is a version bump of this schema and of that vocabulary contract.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -23,8 +23,12 @@
     },
     "record_schema": {
       "type": "integer",
-      "const": 4,
+      "const": 5,
       "description": "The RECORD_SCHEMA version of the embedded finding fields. The export carries the record envelope verbatim, so the envelope's own version travels with it rather than being inferred."
+    },
+    "child_output_tail": {
+      "type": ["null", "string"],
+      "description": "The bounded captured tail of the child's output, both streams labelled, added with record schema 5 (#126). Always null on a finding record -- findings are SURVIVED or NO_COVERAGE, the statuses that carry no child-output evidence -- but the field travels verbatim so a consumer may treat exported lines and results.jsonl lines with one parser, exactly as killreason does."
     },
     "survival_reason": {
       "type": ["null", "string"],
@@ -123,6 +127,7 @@
     "schema", "exported", "moonbuggy", "record_schema", "survival_reason",
     "id", "status", "file", "line", "operator", "category", "nearest_test",
     "tests_run", "duration", "module_level", "suppressed", "logging_call",
-    "original", "mutated", "diff", "accepted", "accept_reason", "killreason"
+    "original", "mutated", "diff", "accepted", "accept_reason", "killreason",
+    "child_output_tail"
   ]
 }

@@ -645,9 +645,13 @@ def test_no_bare_print_runs_while_the_live_region_is_open(tmp_path, monkeypatch)
 def test_the_agent_artifacts_are_unchanged_byte_for_byte(tmp_path):
     """Constraint 1, pinned against a real run rather than a synthetic record.
 
-    `results.txt` is compared whole. `results.jsonl` carries a wall-clock
-    `duration` per mutant, which is the one field a rerun cannot reproduce, so
-    it is normalised to 0.0 and every other byte of every line is compared.
+    `results.txt` is compared whole. `results.jsonl` carries two fields a
+    rerun cannot reproduce byte for byte: the wall-clock `duration` per
+    mutant, normalised to 0.0, and -- since record schema 5 -- the captured
+    child output, whose diagnostic content embeds the absolute paths of the
+    machine that produced it (a faulthandler dump frames the hung code by
+    path). The tail is pinned for shape -- a non-null tail stays a non-null
+    tail -- and normalised to a constant, the same reason duration is.
     """
     main(["--project", SAMPLE_PROJECT, "--output-dir", str(tmp_path)])
 
@@ -656,8 +660,16 @@ def test_the_agent_artifacts_are_unchanged_byte_for_byte(tmp_path):
         encoding="utf-8"
     )
 
+    def normalised(line: str) -> dict:
+        record = json.loads(line)
+        record["duration"] = 0.0
+        record["child_output_tail"] = (
+            "<captured>" if record["child_output_tail"] is not None else None
+        )
+        return record
+
     produced = [
-        json.dumps({**json.loads(line), "duration": 0.0}, sort_keys=True)
+        json.dumps(normalised(line), sort_keys=True)
         for line in (tmp_path / "results.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
