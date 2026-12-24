@@ -516,7 +516,12 @@ def run_session(
             to the separate cold path when the warm host cannot complete, so a
             host failure costs time rather than correctness.
     """
-    from .coverage_pass import prewarm_reader, read_coverage_data, run_baseline_pass
+    from .coverage_pass import (
+        coverage_core_env,
+        prewarm_reader,
+        read_coverage_data,
+        run_baseline_pass,
+    )
 
     project_dir = Path(project_dir)
     if jobs is None:
@@ -664,6 +669,7 @@ def run_session(
             probes=probes,
             on_result=stream,
             extra_args=extra_args,
+            env_updates=None if stored_map is not None else coverage_core_env(),
         )
         mutant_wall = time.perf_counter() - mutants_began
 
