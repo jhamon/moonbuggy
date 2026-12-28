@@ -128,7 +128,7 @@ def _classify_via_crash_path(monkeypatch, tmp_path, returncode: int) -> str:
     calls["returncode"] = returncode
     return runner_mod._run_pytest(
         tmp_path, cast(Mutant, fake_mutant), [], 1.0, sys.executable, 0
-    )
+    )[0]
 
 
 def test_crash_path_maps_completion_codes_to_the_three_clean_verdicts(

@@ -325,6 +325,15 @@ def _show(args: argparse.Namespace) -> int:
     print("diff")
     for line in record["diff"].splitlines():
         print(f"  {line}")
+    tail = record.get("child_output_tail")
+    if tail:
+        # The captured child output (#126): what the crashed, errored or hung
+        # child itself said, on both its channels. Absent on records written
+        # before capture existed, and empty when the child wrote nothing --
+        # both print nothing here rather than a misleading empty section.
+        print("output")
+        for line in tail.splitlines()[-30:]:
+            print(f"  {line}")
     return 0
 
 

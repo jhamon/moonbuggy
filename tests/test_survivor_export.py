@@ -28,7 +28,7 @@ from moonbuggy.report import RECORD_SCHEMA, read_jsonl, render_line
 SCHEMA_VERSION = 1
 
 # The envelope version the embedded finding fields carry.
-RECORD_SCHEMA_VERSION = 4
+RECORD_SCHEMA_VERSION = 5
 
 # The canonical field set of an export record: the record envelope verbatim
 # plus the export's own additions. A field promoted into this set is a version
@@ -63,6 +63,7 @@ EXPORT_FIELDS = frozenset(
         "accepted",
         "accept_reason",
         "killreason",
+        "child_output_tail",
     }
 )
 
@@ -109,6 +110,7 @@ def _golden(**overrides):
         "accepted": False,
         "accept_reason": None,
         "killreason": None,
+        "child_output_tail": None,
     }
     record.update(overrides)
     return record
@@ -128,7 +130,7 @@ def test_required_field_set_is_frozen():
 
 
 def test_export_fields_extend_the_record_envelope_exactly():
-    """Everything that is not export pin/provenance IS the schema-4 envelope."""
+    """Everything that is not export pin/provenance IS the schema-5 envelope."""
     from moonbuggy.report import Record
 
     envelope = set(Record.__annotations__)

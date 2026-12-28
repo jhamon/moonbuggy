@@ -9,7 +9,7 @@ the JSONL yourself". This module is the missing surface: one command
 the frozen schema at ``schemas/survivor-export.v1.schema.json``.
 
 The record is the :func:`moonbuggy.report.record_for` envelope **verbatim** --
-every key a schema-4 record carries, including ``original``/``mutated``/``diff``
+every key a schema-5 record carries, including ``original``/``mutated``/``diff``
 (the plaintext line deliberately withholds those, but a machine consumer
 re-injecting the mutant needs them) -- plus the export's own fields: the
 version pin, the export provenance, and ``survival_reason``. Reusing the
@@ -66,7 +66,7 @@ def derive_survival_reason(record: Record) -> str | None:
     """The survival-reason token for one record, by the frozen precedence table.
 
     Args:
-        record: a schema-4 finding record. The derivation reads only fields
+        record: a schema-5 finding record. The derivation reads only fields
             the record already carries, so any consumer that can parse the
             record can re-derive the same token (the contract's machine
             record == derivation rule).
