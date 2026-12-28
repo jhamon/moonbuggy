@@ -469,6 +469,69 @@ def prebuild_mutant_config(extra_args: Iterable[str] = ()) -> object | None:
         return None
 
 
+def _missing_node_ids(error: BaseException) -> list[str]:
+    """Recover the node ids pytest could not resolve from its UsageError.
+
+    pytest collects every argument it was given and only then raises, listing
+    each unresolved id in the exception's ``args`` -- either as
+    ``not found: <id>`` (nothing matched under any collector) or as
+    ``found no collectors for <id>`` (no plugin offered to collect it). Both
+    spellings name exactly one id on their first line; anything else in
+    ``args`` is an unrelated usage complaint and is ignored.
+
+    The ids come back as pytest spells them at collection time -- absolute
+    when it resolved the argument against the invocation directory -- so
+    :func:`_drop_missing` matches them back onto the caller's ids rather
+    than this function pre-normalising.
+    """
+    missing: list[str] = []
+    for message in getattr(error, "args", ()):
+        text = str(message)
+        for marker in ("not found: ", "found no collectors for "):
+            if text.startswith(marker):
+                missing.append(text[len(marker) :].split("\n", 1)[0])
+                break
+    return missing
+
+
+def _names_missing(node_id: str, missing: list[str]) -> bool:
+    """True when ``node_id`` is one of the ``missing`` ids pytest named.
+
+    pytest may spell the id absolute -- resolved against the invocation
+    directory -- where the caller passed it relative. A suffix match on a
+    path boundary is the join: ``/proj/tests/x.py::t`` names the same test
+    as ``tests/x.py::t``, and the boundary check keeps ``b.py::t`` from
+    matching ``ab.py::t``.
+    """
+    for gone in missing:
+        if gone == node_id:
+            return True
+        if gone.endswith(node_id) and gone[-len(node_id) - 1] in "/\\":
+            return True
+    return False
+
+
+def warn_dropped_ids(missing: list[str]) -> None:
+    """Say, naming them, which selected node ids are being given up on.
+
+    Public because both run paths -- the warm host's precollect and the
+    serial path's selection filter -- drop unresolvable ids and owe the user
+    the same warning about it.
+
+    Printed to stderr rather than ``warnings.warn`` on purpose: the warm
+    host runs under the project's own pytest config, and a project with
+    ``filterwarnings = ["error"]`` would escalate the warning into the very
+    collection crash this function exists to explain away. The CLI's other
+    warnings (``cli/exec.py``) use the same ``moonbuggy: warning:`` shape.
+    """
+    print(
+        f"moonbuggy: warning: dropping {len(missing)} test node id(s) pytest "
+        "cannot resolve; mutants whose selection only names these get no "
+        "verdict: " + ", ".join(missing),
+        file=sys.stderr,
+    )
+
+
 def precollect(
     config: object,
     node_ids: Iterable[str],
@@ -527,33 +590,74 @@ def precollect(
             each grandchild. None on any failure, including a collection error:
             a session that could not collect cleanly must not be the one every
             mutant is judged against.
+
+        Node ids pytest cannot resolve are the one collection failure that
+        says nothing about the suite: they are dropped -- with a warning
+        naming them -- and collection is retried once with what remains, so
+        one stale or unrepr-able id costs the mutants that select it their
+        verdict, not the whole run its collected session. Only when nothing
+        resolves, or the usage error names no id at all, does precollect
+        return None.
     """
     ids = sorted(set(node_ids))
     if not ids:
         return None
     try:
-        from _pytest.config import _prepareconfig
-
-        collect_config = _prepareconfig(
-            _mutant_args((), extra_args, False), [_SELECTED_ONLY, _KILL_REASON]
-        )
+        from _pytest.config import UsageError, _prepareconfig
     except BaseException:
         return None
-    session = None
-    try:
-        from _pytest.main import Session
 
-        collect_config.args = ids
-        collect_config.option.file_or_dir = ids
-        session = Session.from_config(collect_config)
-        session.exitstatus = 0
-        # Both of these ran once per grandchild before and now run once here.
-        # The mirror-image `pytest_sessionfinish` stays in the grandchild, so
-        # a plugin still sees exactly one finish per process that runs tests.
-        collect_config._do_configure()
-        collect_config.hook.pytest_sessionstart(session=session)
-        session.perform_collect()
-    except BaseException:
+    session: object | None = None
+    # One retry, not a loop: the first pass drops the ids the error names,
+    # so a second failure names nothing new and a third attempt could only
+    # spin.
+    for _attempt in range(2):
+        try:
+            collect_config = _prepareconfig(
+                _mutant_args((), extra_args, False), [_SELECTED_ONLY, _KILL_REASON]
+            )
+        except BaseException:
+            return None
+        session = None
+        try:
+            from _pytest.main import Session
+
+            collect_config.args = ids
+            collect_config.option.file_or_dir = ids
+            session = Session.from_config(collect_config)
+            session.exitstatus = 0
+            # Both of these ran once per grandchild before and now run once here.
+            # The mirror-image `pytest_sessionfinish` stays in the grandchild, so
+            # a plugin still sees exactly one finish per process that runs tests.
+            collect_config._do_configure()
+            collect_config.hook.pytest_sessionstart(session=session)
+            session.perform_collect()
+        except UsageError as error:
+            # An id pytest cannot resolve is a property of the coverage map,
+            # not of the suite -- the other ids may all be fine. Give up on
+            # exactly the ones the error names and retry with the rest.
+            missing = _missing_node_ids(error)
+            if not missing:
+                return None
+            remaining = [
+                node_id for node_id in ids if not _names_missing(node_id, missing)
+            ]
+            if len(remaining) == len(ids):
+                # Nothing the error names maps back onto an id we passed;
+                # dropping nothing would spin the retry.
+                return None
+            warn_dropped_ids([node_id for node_id in ids if node_id not in remaining])
+            if not remaining:
+                return None
+            ids = remaining
+            continue
+        except BaseException:
+            return None
+        break
+    else:
+        # Both attempts hit unresolvable ids. Unreachable in practice -- the
+        # retry's ids all resolved or the loop returned -- but the fallback
+        # is the pre-fix behaviour, never a half-collected session.
         return None
     if session.testsfailed or session.shouldstop or not session.items:
         # A collection error here would otherwise be inherited by every

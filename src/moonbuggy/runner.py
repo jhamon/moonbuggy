@@ -218,6 +218,15 @@ def run_mutants(
         )
 
     results = []
+    # One collection answers resolvability for every id selection can ask
+    # about. The warm fork path gets the same service from precollect; here
+    # the runs are fresh processes, so the check is its own throwaway pytest.
+    union = linemap.all_tests()
+    resolvable = _resolve_ids(project_dir, python, union, timeout)
+    if resolvable is not None:
+        dropped = sorted(set(union) - resolvable)
+        if dropped:
+            forkserver.warn_dropped_ids(dropped)
     for mutant in mutants:
         result = run_one(
             project_dir,
@@ -229,6 +238,7 @@ def run_mutants(
             cache,
             use_fork,
             flaky,
+            resolvable=resolvable,
         )
         results.append(result)
         if on_result is not None:
@@ -330,6 +340,7 @@ def run_one(
     use_fork: bool = False,
     flaky: Iterable[str] = (),
     outcomes: str | os.PathLike[str] | None = None,
+    resolvable: frozenset[str] | None = None,
 ) -> Result:
     """Run one mutant against its selected tests.
 
@@ -352,6 +363,11 @@ def run_one(
             exit-code byte and nothing else -- so asking for outcomes turns
             forking off, said here rather than left as a file that silently
             never appears.
+        resolvable: the node ids pytest is known to resolve, or None when
+            that is unknown. Given a set, selection keeps only ids in it: an
+            id the coverage map recorded that pytest can no longer resolve
+            would exit 4 and read SUSPICIOUS, taking the mutant's resolvable
+            tests down with it. See :func:`_resolve_ids`.
 
     Returns:
         A :class:`Result`, whose status is one of KILLED, KILLED_BY_ERROR,
@@ -363,6 +379,8 @@ def run_one(
         return Result(mutant, "SKIPPED", 0, 0.0)
 
     selected = sorted(linemap.select_for(mutant))
+    if resolvable is not None:
+        selected = [node_id for node_id in selected if node_id in resolvable]
     nearest = selected[0] if selected else None
 
     if set(flaky).intersection(selected):
@@ -1097,6 +1115,91 @@ def _base_args(project_dir: str | os.PathLike[str]) -> list[str]:
     the directory moonbuggy actually runs from.
     """
     return ["-q", "-p", "no:cacheprovider", "--rootdir", str(project_dir)]
+
+
+def _resolve_ids(
+    project_dir: str | os.PathLike[str],
+    python: str,
+    node_ids: Iterable[str],
+    timeout: float,
+) -> frozenset[str] | None:
+    """Collect the given node ids once, and return the ones pytest resolves.
+
+    One throwaway `pytest --collect-only` run answers, for every id the
+    coverage map can ever select, whether pytest can still resolve it. The
+    ids the coverage pass recorded and the ids a fresh pytest process
+    resolves can differ -- a parametrization baked from an object address, a
+    timestamped parameter, a test renamed after the map was written -- and
+    handing such an id to a mutant's run exits 4, reading SUSPICIOUS for a
+    mutant that never got to run its resolvable tests.
+
+    Args:
+        project_dir: the project root, which is also pytest's working
+            directory for the collection.
+        python: interpreter to run the throwaway pytest under.
+        node_ids: the candidate node ids, as the coverage map spells them.
+        timeout: seconds before the collection is abandoned (returns None).
+
+    Returns:
+        the resolvable ids, or None when the collection itself failed for a
+        reason that is not an unresolvable id -- a broken suite, a plugin
+        error -- where filtering would hide a real problem the baseline check
+        is responsible for catching.
+    """
+    ids = sorted(set(node_ids))
+    if not ids:
+        return frozenset()
+    # The collected ids travel out of band: pytest's terminal output does not
+    # list them at all under -q once the run ends in a usage error, and the
+    # error's own text spells ids absolute and can drop a parametrized
+    # suffix. The plugin records exactly what collection resolved to, even
+    # when the run ends in that error (the hook sits in the finally block).
+    fd, collected_path = tempfile.mkstemp(prefix="moonbuggy-collect-", suffix=".json")
+    os.close(fd)
+    command = [
+        python,
+        "-m",
+        "pytest",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "moonbuggy.collectrec",
+        "--rootdir",
+        str(project_dir),
+        *ids,
+    ]
+    env = dict(os.environ, MOONBUGGY_COLLECT_OUT=collected_path)
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        os.unlink(collected_path)
+        return None
+    if proc.returncode not in (0, 4):
+        # Exit 4 (usage error) is expected here -- it is the not-found
+        # signal, and the recorded file still says what did collect.
+        # Anything else means the suite itself is broken.
+        os.unlink(collected_path)
+        return None
+    try:
+        with open(collected_path) as file:
+            payload = json.load(file)
+        resolved = frozenset(payload["ids"])
+    except (OSError, ValueError, KeyError):
+        resolved = None
+    finally:
+        os.unlink(collected_path)
+    if resolved is None:
+        return None
+    return resolved & frozenset(ids)
 
 
 def check_selection_is_runnable(
