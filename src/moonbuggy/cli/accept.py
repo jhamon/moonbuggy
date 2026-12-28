@@ -36,15 +36,25 @@ def _accept(args: argparse.Namespace) -> int:
 
     if args.list:
         return _accept_list(entries, _display_path(path, project_dir))
-    if not args.mutant_id:
+    # Duplicates collapse silently: the same id twice is one decision, and the
+    # ledger forbids two entries for one id anyway.
+    ids = list(dict.fromkeys(args.mutant_ids))
+    if args.from_stdin:
+        # One id per line is the contract (jq -r prints exactly that), but
+        # splitting on any whitespace keeps a paste of `--list`-style output
+        # from turning into an error for no reason. Empty lines are skipped:
+        # `grep` that matched nothing must not look like a crash.
+        piped = sys.stdin.read().split()
+        ids = list(dict.fromkeys([*ids, *piped]))
+    if not ids:
         print(
-            "moonbuggy: accept needs a mutant id (or --list). "
+            "moonbuggy: accept needs a mutant id (or --list, or --from-stdin). "
             "Ids are the `id=...` token on each result line.",
             file=sys.stderr,
         )
         return 2
     if args.remove:
-        return _accept_remove(entries, args.mutant_id, path, project_dir)
+        return _accept_remove(entries, ids, path, project_dir)
     if not args.reason:
         print(
             "moonbuggy: accept needs --reason. An acceptance without one is a "
@@ -52,7 +62,7 @@ def _accept(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    return _accept_add(entries, args, path, project_dir)
+    return _accept_add(entries, ids, args, path, project_dir)
 
 
 def _accept_list(entries: list[Entry], path: str) -> int:
@@ -71,27 +81,40 @@ def _accept_list(entries: list[Entry], path: str) -> int:
 
 
 def _accept_remove(
-    entries: list[Entry], mutant_id: str, path: Path, project_dir: Path
+    entries: list[Entry], ids: list[str], path: Path, project_dir: Path
 ) -> int:
-    kept = [entry for entry in entries if entry.id != mutant_id]
-    if len(kept) == len(entries):
+    removed = [entry for entry in entries if entry.id in ids]
+    missing = [mid for mid in ids if mid not in {e.id for e in entries}]
+    if not removed:
         print(
-            f"moonbuggy: no entry for {mutant_id} in "
+            f"moonbuggy: no entry for {missing[0]} in "
             f"{_display_path(path, project_dir)}",
             file=sys.stderr,
         )
         return 2
-    save_accepted(path, kept)
-    print(
-        f"moonbuggy: removed {mutant_id} from {_display_path(path, project_dir)}. "
-        "It is reported as a finding again from the next run.",
-        file=sys.stderr,
-    )
+    save_accepted(path, [entry for entry in entries if entry.id not in ids])
+    for entry in removed:
+        print(
+            f"moonbuggy: removed {entry.id} from {_display_path(path, project_dir)}. "
+            "It is reported as a finding again from the next run.",
+            file=sys.stderr,
+        )
+    if missing:
+        print(
+            f"moonbuggy: no entry for {', '.join(missing)} in "
+            f"{_display_path(path, project_dir)}",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 
 def _accept_add(
-    entries: list[Entry], args: argparse.Namespace, path: Path, project_dir: Path
+    entries: list[Entry],
+    ids: list[str],
+    args: argparse.Namespace,
+    path: Path,
+    project_dir: Path,
 ) -> int:
     # The mutation's text comes from the last run's records rather than from
     # re-generating mutants: it is the run the human just read, and it is what
@@ -106,46 +129,74 @@ def _accept_add(
             file=sys.stderr,
         )
         return 2
-    record = find_record(read_jsonl(results), args.mutant_id)
-    if record is None:
+    # Everything is looked up before anything is written, so a bulk acceptance
+    # is all-or-nothing: a typo in one id of twenty must not leave a ledger
+    # with nineteen entries the caller believes is twenty.
+    records = []
+    missing = []
+    for mutant_id in ids:
+        record = find_record(read_jsonl(results), mutant_id)
+        if record is None:
+            missing.append(mutant_id)
+        else:
+            records.append(record)
+    if missing:
+        suffix = "" if len(missing) == 1 else "s"
         print(
-            f"moonbuggy: no mutant with id {args.mutant_id} in "
+            f"moonbuggy: no mutant with id{suffix} {', '.join(missing)} in "
             f"{_display_path(results, project_dir)}",
             file=sys.stderr,
         )
         return 2
 
-    entry = entry_for(
-        record["id"],
-        record["file"],
-        record["operator"],
-        record["original"],
-        record["mutated"],
-        reason=args.reason,
-    )
+    new_entries = [
+        entry_for(
+            record["id"],
+            record["file"],
+            record["operator"],
+            record["original"],
+            record["mutated"],
+            reason=args.reason,
+        )
+        for record in records
+    ]
     existed = path.exists()
-    kept = [e for e in entries if e.id != entry.id]
-    save_accepted(path, [*kept, entry])
+    replaced_ids = {e.id for e in entries} & {e.id for e in new_entries}
+    kept = [e for e in entries if e.id not in {n.id for n in new_entries}]
+    save_accepted(path, [*kept, *new_entries])
 
-    verb = "updated" if len(kept) != len(entries) else "accepted"
-    print(
-        f"moonbuggy: {verb} {entry.id} in {_display_path(path, project_dir)}. "
-        "It still runs and is still reported; it is counted separately.",
-        file=sys.stderr,
-    )
-    if record["status"] not in FINDING_STATUSES:
-        # Accepting a killed mutant is not an error -- the ledger is about the
-        # mutation, and a test may stop killing it tomorrow -- but silence here
-        # would let someone believe they had explained away a finding they had
-        # not.
+    display = _display_path(path, project_dir)
+    if len(new_entries) == 1:
+        entry = new_entries[0]
+        verb = "updated" if entry.id in replaced_ids else "accepted"
         print(
-            f"moonbuggy: note -- {entry.id} was {record['status']} in that run, "
-            "so the acceptance does nothing until it survives.",
+            f"moonbuggy: {verb} {entry.id} in {display}. "
+            "It still runs and is still reported; it is counted separately.",
             file=sys.stderr,
         )
+    else:
+        updated = len(replaced_ids)
+        print(
+            f"moonbuggy: accepted {len(new_entries)} mutants in {display} "
+            f"({updated} updated, {len(new_entries) - updated} new). "
+            "They still run and are still reported; they are counted separately.",
+            file=sys.stderr,
+        )
+    for record in records:
+        if record["status"] not in FINDING_STATUSES:
+            # Accepting a killed mutant is not an error -- the ledger is about
+            # the mutation, and a test may stop killing it tomorrow -- but
+            # silence here would let someone believe they had explained away a
+            # finding they had not. A bulk acceptance selects by pattern, so it
+            # is the likeliest way to sweep in a mutant that was not a finding.
+            print(
+                f"moonbuggy: note -- {record['id']} was {record['status']} in "
+                "that run, so the acceptance does nothing until it survives.",
+                file=sys.stderr,
+            )
     if not existed and is_git_ignored(path):
         print(
-            f"moonbuggy: warning -- git ignores {_display_path(path, project_dir)}, "
+            f"moonbuggy: warning -- git ignores {display}, "
             "so this decision will not be committed and the next clone will "
             "not have it. The ledger is meant to be in version control: in "
             ".gitignore, replace `.moonbuggy/` with `.moonbuggy/*` followed by "

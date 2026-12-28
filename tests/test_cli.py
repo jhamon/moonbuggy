@@ -67,12 +67,13 @@ def throwaway(tmp_path):
     return tmp_path
 
 
-def moonbuggy(*args, cwd, expect=None):
+def moonbuggy(*args, cwd, expect=None, input=None):
     proc = subprocess.run(
         [sys.executable, "-m", "moonbuggy.cli", *args],
         cwd=cwd,
         capture_output=True,
         text=True,
+        input=input,
         timeout=300,
     )
     if expect is not None:
@@ -867,6 +868,80 @@ def test_accept_list_and_remove_round_trip(throwaway):
 
     moonbuggy("accept", "--remove", mutant_id, cwd=throwaway, expect=0)
     assert mutant_id not in moonbuggy("accept", "--list", cwd=throwaway).stdout
+
+
+def test_accept_takes_more_than_one_id(throwaway):
+    # A module with no test file, so its mutants are NO_COVERAGE findings and
+    # the fixture holds two of them.
+    (throwaway / "extra.py").write_text("def helper(n):\n    return n + 1\n")
+    moonbuggy(cwd=throwaway)
+    ids = [finding["id"] for finding in _findings(throwaway)[:2]]
+    assert len(ids) == 2, "the fixture must produce two findings for this test"
+
+    proc = moonbuggy(
+        "accept", *ids, "-r", "equivalent: reviewed as a shape", cwd=throwaway, expect=0
+    )
+
+    assert "accepted 2 mutants" in proc.stderr
+    listed = moonbuggy("accept", "--list", cwd=throwaway, expect=0)
+    for mutant_id in ids:
+        assert mutant_id in listed.stdout
+
+
+def test_accept_bulk_is_all_or_nothing(throwaway):
+    # One typo in a batch of ids must not leave a ledger with the rest of the
+    # batch in it: the caller believes it accepted twenty, and it did not.
+    moonbuggy(cwd=throwaway)
+    good_id = _findings(throwaway)[0]["id"]
+
+    proc = moonbuggy(
+        "accept",
+        good_id,
+        "lib.py:99:constant_int:0",
+        "-r",
+        "equivalent",
+        cwd=throwaway,
+        expect=2,
+    )
+
+    assert "no mutant with id lib.py:99:constant_int:0" in proc.stderr
+    assert not (throwaway / ".moonbuggy" / "accepted.toml").exists()
+
+
+def test_accept_reads_ids_from_stdin(throwaway):
+    # The jq recipe: a filter selects the pattern of survivors, prints one id
+    # per line, and the ids are accepted in one step with the shape's reason.
+    (throwaway / "extra.py").write_text("def helper(n):\n    return n + 1\n")
+    moonbuggy(cwd=throwaway)
+    ids = [finding["id"] for finding in _findings(throwaway)[:2]]
+    assert len(ids) == 2, "the fixture must produce two findings for this test"
+
+    proc = moonbuggy(
+        "accept",
+        "--from-stdin",
+        "-r",
+        "equivalent: reviewed as a shape",
+        cwd=throwaway,
+        expect=0,
+        input="\n".join([*ids, ""]),
+    )
+
+    assert "accepted 2 mutants" in proc.stderr
+    assert len(moonbuggy("accept", "--list", cwd=throwaway).stdout.splitlines()) == 2
+
+
+def test_accept_bulk_remove_takes_a_list(throwaway):
+    (throwaway / "extra.py").write_text("def helper(n):\n    return n + 1\n")
+    moonbuggy(cwd=throwaway)
+    ids = [finding["id"] for finding in _findings(throwaway)[:2]]
+    assert len(ids) == 2, "the fixture must produce two findings for this test"
+    moonbuggy("accept", *ids, "-r", "equivalent", cwd=throwaway, expect=0)
+
+    proc = moonbuggy("accept", "--remove", *ids, cwd=throwaway, expect=0)
+
+    for mutant_id in ids:
+        assert f"removed {mutant_id}" in proc.stderr
+        assert mutant_id not in moonbuggy("accept", "--list", cwd=throwaway).stdout
 
 
 # --- `moonbuggy run <id>`: the fix-verify loop -------------------------------

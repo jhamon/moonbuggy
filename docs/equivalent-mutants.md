@@ -345,6 +345,62 @@ are refused rather than guessed — equivalence is a judgement about a line in i
 context, and moonbuggy will not apply your decision to a line you did not make
 it about.
 
+### Accepting a pattern in one step
+
+Most equivalent mutants arrive in shapes, not singles: the pool-size cap, the
+`strict=False`, the cache bound that nothing asserts on. Reviewing each one
+individually teaches you nothing new the second time, and `accept` takes one id
+at a time no more than it has to. It takes a list of ids, and `--from-stdin`
+takes the list from a pipeline, so a shape you have reviewed once can be
+accepted for every mutant that matches it in one step:
+
+```{code-block} console
+$ jq -r 'select(.status=="SURVIVED") | select(.mutated | contains("strict=False")) | .id' \
+    .moonbuggy/results.jsonl \
+  | moonbuggy accept --from-stdin --reason \
+    "equivalent: the sequences are equal length by construction, so strict=False cannot fire"
+moonbuggy: accepted 3 mutants in .moonbuggy/accepted.toml (0 updated, 3 new). They still run and are still reported; they are counted separately.
+```
+
+`jq -r ... | .id` prints one id per line, which is exactly what `--from-stdin`
+reads; the count it accepted is printed on stderr so you can compare it against
+what the filter matched before you trust it. The four shapes from a large SDK
+suite, as `jq` fragments against `results.jsonl`:
+
+| Shape | `jq` fragment |
+|---|---|
+| `ThreadPoolExecutor(max_workers=min(n, 32))` → `min(n, 33)` | `select(.mutated \| contains("min(n, 33)"))` |
+| `zip(a, b, strict=True)` → `strict=False` | `select(.mutated \| contains("strict=False"))` |
+| `if len(cache) < 256:` → `< 257` | `select(.original \| contains("len(cache) < 256")) \| select(.mutated \| contains("< 257"))` |
+| `if keys <= {"json"}:` → `keys < {"json"}` | `select(.mutated \| contains("< {\\"json\\"}"))` |
+
+Prefix each with `select(.status=="SURVIVED") |` (or `NO_COVERAGE` — both are
+findings) and pipe the ids through. Match on the **mutated** text rather than
+the id pattern: ids are `path:line:operator:index`, so they shift with every
+insertion, while the mutated line is what the fingerprint keys on anyway.
+
+Three properties worth knowing before you pipe anything in:
+
+**The same `--reason` is written for every id.** That is the point — the
+pattern was reviewed once, as a shape — and the reason is what a reviewer
+re-reads when a line changes elsewhere and quietly invalidates the argument.
+Write the reason for the *shape*, not for one mutant.
+
+**It is all-or-nothing.** Every id is resolved against the run's
+`results.jsonl` before anything is written; one typo in twenty ids means exit
+code 2, the offenders named, and an unchanged ledger. And the run-summary note
+applies per id: a bulk filter that sweeps in a `KILLED` mutant is told so, one
+line per mutant, rather than accepting it silently.
+
+**Deduplication is silent.** The same id twice on the command line and in the
+pipe is one entry; the ledger forbids two entries for one id, so there is
+nothing to decide. `--remove` takes a list the same way, so un-accepting a
+mistaken pattern is one step too:
+
+```{code-block} console
+$ moonbuggy accept --remove lib.py:5:comparison_swap:0 lib.py:6:constant_int:0
+```
+
 ### The CI gate
 
 ```{code-block} console
