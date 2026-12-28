@@ -12,7 +12,9 @@ finding. A map with a spurious extra test only costs time. Every judgement call
 below therefore favours the larger set.
 """
 
+import ast
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -76,6 +78,11 @@ class LineMap:
         # than trusted: `read_coverage_data` passes resolved paths but
         # `from_dict` passes whatever the cache file held.
         self._import_time = {(self._normalise(f), n) for f, n in import_time}
+        # File text is read once per path and cached: `_tests_referencing`
+        # scans every distinct test file once per run, and a large suite can
+        # name the same file from hundreds of node ids.
+        self._file_texts: dict[Path, str] = {}
+        self._module_sources: dict[str, str] = {}
 
     def tests_covering(self, module: str, line: int) -> set[str]:
         """The node ids of tests that executed `line` of `module`."""
@@ -97,9 +104,17 @@ class LineMap:
         from "genuinely uncovered", and running everything is the wasteful
         side of the trade this map always takes: a spurious extra test costs
         time, a missing one is a false finding.
+
+        A module-level line narrows before it widens (#128): it goes to the
+        tests that can actually observe the module -- every test the map saw
+        execute any line of it, plus every test file that mentions a name the
+        mutated statement binds (a test can observe a constant it imported at
+        collection time without ever executing the module's measured lines).
+        The whole suite remains the fallback when that union is empty, because
+        an empty selection still reports a false NO_COVERAGE.
         """
         if mutant.module_level:
-            return self.all_tests()
+            return self.select_for_module_level(mutant)
         covering = self.tests_covering(mutant.module, mutant.line)
         if covering or not self._executed_at_import(mutant):
             return covering
@@ -133,6 +148,97 @@ class LineMap:
     def _executed_at_import(self, mutant: Mutant) -> bool:
         """Whether the mutant's line ran only before any test context began."""
         return (self._normalise(mutant.module), mutant.line) in self._import_time
+
+    def select_for_module_level(self, mutant: Mutant) -> set[str]:
+        """The tests that can observe an import-time mutant, non-empty or all.
+
+        Args:
+            mutant: a mutant whose `module_level` flag is set.
+
+        Returns:
+            The union of the tests that executed any measured line of the
+            mutated module and the tests whose file references a name the
+            mutated statement binds; or `all_tests()` when both are empty.
+        """
+        resolved = self._normalise(mutant.module)
+        touched: set[str] = set()
+        for (path, _line), tests in self._mapping.items():
+            if self._normalise(path) == resolved:
+                touched |= tests
+        candidates = touched | self._tests_referencing(resolved, mutant.line)
+        return candidates if candidates else self.all_tests()
+
+    def _tests_referencing(self, module: str, line: int) -> set[str]:
+        """Tests whose file mentions a name the mutated statement binds.
+
+        Args:
+            module: the resolved path of the mutated module.
+            line: the mutant's line number in that module.
+
+        Returns:
+            The node ids of tests whose file text references any bound name,
+            or an empty set when the file cannot be read or binds nothing.
+        """
+        names = _bound_names_at(self._module_source(module), line)
+        if not names:
+            return set()
+        alternation = "|".join(re.escape(name) for name in sorted(names))
+        pattern = re.compile(rf"\b(?:{alternation})\b")
+        # One scan per distinct file, not per node id: a parametrised suite
+        # can name the same file tens of thousands of times, and rescanning a
+        # megabyte of text per node id turns selection into the slowest phase
+        # of the run (#128 follow-up measurement at 30k filler tests).
+        by_file: dict[Path, list[str]] = {}
+        for node_id in self._tests:
+            path = self._test_file(node_id)
+            if path is not None:
+                by_file.setdefault(path, []).append(node_id)
+        referencing: set[str] = set()
+        for path, node_ids in by_file.items():
+            text = self._file_text(path)
+            if text is not None and pattern.search(text):
+                referencing.update(node_ids)
+        return referencing
+
+    def _test_file(self, node_id: str) -> Path | None:
+        """The file a test node id lives in, as a path relative to the root.
+
+        Args:
+            node_id: a pytest node id, e.g. ``tests/test_x.py::test_y``.
+
+        Returns:
+            The file path (not required to exist), or None when the node id
+            has no file component.
+        """
+        file_part = node_id.split("::", 1)[0]
+        if not file_part:
+            return None
+        path = Path(file_part)
+        if not path.is_absolute():
+            path = self._project_dir / path
+        return path
+
+    def _file_text(self, path: Path) -> str | None:
+        """A cached read of a test file's text, or None when unreadable."""
+        cached = self._file_texts.get(path)
+        if cached is None:
+            try:
+                cached = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cached = ""
+            self._file_texts[path] = cached
+        return cached or None
+
+    def _module_source(self, path: str) -> str:
+        """A cached read of a mutated module's source, empty when unreadable."""
+        cached = self._module_sources.get(path)
+        if cached is None:
+            try:
+                cached = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cached = ""
+            self._module_sources[path] = cached
+        return cached
 
     def _normalise(self, module: str) -> str:
         cached = self._resolved.get(module)
@@ -219,9 +325,10 @@ class LineMap:
 
         Same union rule ``read_coverage_data`` applies to the recorder's
         outcomes: tests that exist but covered nothing measured still belong
-        in ``all_tests()``, because module-level mutants widen to the whole
-        suite and an empty set would report them NO_COVERAGE -- a claim
-        about the user's suite that is really about ours.
+        in ``all_tests()``, because a module-level mutant with no other
+        observable signal widens to the whole suite, and an empty set would
+        report it NO_COVERAGE -- a claim about the user's suite that is
+        really about ours.
 
         Args:
             known_tests: node ids one fresh run of the suite executed.
@@ -261,6 +368,45 @@ def coverage_core_env() -> dict[str, str]:
     if sys.version_info < (3, 14) or os.environ.get("COVERAGE_CORE"):
         return {}
     return {"COVERAGE_CORE": "ctrace"}
+
+
+def _bound_names_at(source: str, line: int) -> set[str]:
+    """The names the module's top-level statement on `line` binds.
+
+    Used to narrow module-level selection (#128): a test that can observe a
+    module-level binding almost always mentions its name. Overcollecting is
+    the safe direction -- every extra name only widens the selection back
+    toward the whole suite -- so this grabs everything the statement binds,
+    including nested function definitions and import aliases.
+
+    Args:
+        source: the full text of the mutated module.
+        line: the mutant's line number, 1-indexed.
+
+    Returns:
+        The bound names, or an empty set when the source does not parse or
+        no top-level statement covers the line.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return set()
+    names: set[str] = set()
+    for statement in tree.body:
+        end = statement.end_lineno or statement.lineno
+        if not (statement.lineno <= line <= end):
+            continue
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+            elif isinstance(
+                node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                names.add(node.name)
+            elif isinstance(node, ast.alias):
+                names.add((node.asname or node.name).split(".", 1)[0])
+        break
+    return names
 
 
 def run_coverage_pass(
@@ -474,9 +620,10 @@ def read_coverage_data(
             outcome recorder. Coverage contexts only name tests that executed
             a *measured* line, so a module whose functions are never called
             during any test contributes no contexts at all -- and then
-            `all_tests()` is empty, and a module-level mutant that widens to
-            "the whole suite" runs nothing and is reported NO_COVERAGE -- a
-            claim about the user's suite that is really about ours. Found
+            `all_tests()` is empty, and a module-level mutant with no other
+            observable signal widens to "the whole suite", runs nothing and
+            is reported NO_COVERAGE -- a claim about the user's suite that
+            is really about ours. Found
             during a search of real-world open-source suites for module-level
             mis-attributions; see tests/test_module_level_aliases.py.
 

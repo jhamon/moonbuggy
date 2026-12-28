@@ -1,7 +1,7 @@
-KILLED    sample/config.py:9 constant_int line=9 nearest_test=- tests_run=23 killreason=assertion_failed id=sample/config.py:9:constant_int:0
+KILLED    sample/config.py:9 constant_int line=9 nearest_test=- tests_run=2 killreason=assertion_failed id=sample/config.py:9:constant_int:0
 SKIPPED   sample/config.py:11 constant_int line=11 nearest_test=- tests_run=0 killreason=- id=sample/config.py:11:constant_int:0
 KILLED    sample/config.py:15 comparison_swap line=15 nearest_test=- tests_run=2 killreason=assertion_failed id=sample/config.py:15:comparison_swap:0
-KILLED    sample/discounts.py:7 constant_int line=7 nearest_test=- tests_run=23 killreason=assertion_failed id=sample/discounts.py:7:constant_int:0
+KILLED    sample/discounts.py:7 constant_int line=7 nearest_test=- tests_run=5 killreason=assertion_failed id=sample/discounts.py:7:constant_int:0
 KILLED    sample/discounts.py:11 comparison_swap line=11 nearest_test=- tests_run=5 killreason=assertion_failed id=sample/discounts.py:11:comparison_swap:0
 KILLED    sample/discounts.py:15 condition_negation line=15 nearest_test=- tests_run=2 killreason=assertion_failed id=sample/discounts.py:15:condition_negation:0
 KILLED    sample/discounts.py:16 constant_int line=16 nearest_test=- tests_run=1 killreason=assertion_failed id=sample/discounts.py:16:constant_int:0

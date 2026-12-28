@@ -110,14 +110,18 @@ def test_selection_runs_fewer_tests_than_the_whole_suite(serial_results, linemap
     assert all(0 < r.tests_run < total for r in narrowed)
 
 
-def test_module_level_mutants_deliberately_run_everything(serial_results, linemap):
+def test_module_level_mutants_run_the_tests_that_can_observe_them(
+    serial_results, linemap
+):
     """Module-level lines run at import, so the map attributes them to no test.
 
-    Selection widens to the whole suite for these rather than trusting an empty
-    covering set, because "no covering tests" would otherwise be
-    indistinguishable from "genuinely uncovered" and produce a false SURVIVED.
-    Wasteful on a rare case, and the alternative is wrong-and-fast on a silent
-    failure mode.
+    Selection widens for these rather than trusting an empty covering set,
+    because "no covering tests" would otherwise be indistinguishable from
+    "genuinely uncovered" and produce a false SURVIVED. The widen (#128) goes
+    to the tests that can observe the module -- the ones the map saw execute
+    any of its lines, plus test files naming a bound constant -- and only
+    falls back to the whole suite when that union is empty; running 13,875
+    tests for one constant is how module-level mutants all die as TIMEOUT.
     """
     total = len(linemap.all_tests())
     module_level = [
@@ -125,7 +129,10 @@ def test_module_level_mutants_deliberately_run_everything(serial_results, linema
     ]
 
     assert module_level
-    assert all(r.tests_run == total for r in module_level)
+    assert all(0 < r.tests_run <= total for r in module_level)
+    assert any(r.tests_run < total for r in module_level), (
+        "no module-level mutant narrowed at all: the whole-suite widen is back"
+    )
 
 
 def test_uncovered_mutant_runs_no_tests_at_all(serial_results):
