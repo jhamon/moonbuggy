@@ -162,6 +162,30 @@ may be wrong.
 `os._exit()`, or a mutation that makes the code under test do so. There is no
 exit code to read, so there is no status to give.
 
+### macOS: the child segfaults after fork
+
+On macOS a mutant is also `SUSPICIOUS` when its test touches a framework that
+does not survive `fork()` without `exec`. moonbuggy's children are forked, and
+two system libraries crash in exactly that state. The child's stderr is
+discarded, so the only symptom is the `SUSPICIOUS` line itself.
+
+**TLS clients that read the keychain.** A test that builds a TLS gRPC channel
+whose Rust layer uses `rustls-native-certs` 0.8 (via `security-framework`)
+reads keychain trust settings over XPC: SIGSEGV in `SecTrustSettingsXPCRead`.
+
+**Workaround:** set `SSL_CERT_FILE` to a CA bundle such as certifi's
+(`python -c "import certifi; print(certifi.where())"`), so rustls-native-certs
+skips the platform store entirely.
+
+**HTTP clients that read system proxies.** A test that builds
+`httpx.Client()` with default `trust_env` calls `urllib.request.getproxies()`,
+which on macOS reaches `getproxies_macosx_sysconf` →
+`SCDynamicStoreCopyProxiesWithOptions`: SIGSEGV.
+
+**Workaround:** set any `*_proxy` env var httpx does not use, for example
+`ftp_proxy=http://127.0.0.1:9`. A non-empty `getproxies_environment()` result
+makes the system lookup unnecessary, so it never runs.
+
 ## A mutant is `TIMEOUT`
 
 The mutation made the tests take longer than `--timeout` (default 30 seconds).
