@@ -525,7 +525,7 @@ lines are stable byte-for-byte for unchanged input.
 | `category` | string | same as `operator` today; a separate taxonomy is deferred until there is survivor data to design one against |
 | `nearest_test` | string or null | for survivors, the first covering test — where to start reading; always null for `NO_COVERAGE`, which has none |
 | `tests_run` | integer | how many tests were selected for this mutant |
-| `duration` | number | seconds spent running this mutant's tests |
+| `duration` | number | seconds spent running this mutant's tests — see the note below on what that measures |
 | `module_level` | boolean | true when the line runs at import time, which widens selection to the whole suite |
 | `suppressed` | boolean | true when the mutant was settled without running: the skip marker, or a suppressed logging mutant |
 | `logging_call` | boolean | true when the mutation sits inside the arguments of a logging call, whether or not it was run |
@@ -536,6 +536,16 @@ lines are stable byte-for-byte for unchanged input.
 | `accept_reason` | string or null | the reason recorded for it, or null |
 | `killreason` | string or null | why a killed mutant died; one of `assertion_failed`, `test_errored`, `execution_crash`, or `flaky_probe`; null for non-kill statuses. Added in schema 4. |
 | `child_output_tail` | string or null | on `SUSPICIOUS`, `TIMEOUT` and `KILLED_BY_ERROR`, the tail of what the child printed on its two streams, each capped at 8 KB and labelled `[stdout]` / `[stderr]`; null otherwise, and null on records written before capture existed. Added in schema 5. |
+
+**What `duration` measures.** It is one mutant's own in-child test time, not the
+wall clock of the run. Mutants run concurrently, so summing `duration` across
+records can exceed the run's `elapsed` — and exceed `--timeout` — while every
+individual child stayed inside its deadline. A large total is an aggregate over
+overlapping children, never evidence that a single child ran longer than the
+deadline. On the fork-batch path, where concurrent children share one clock, the
+per-record `duration` is an averaged share of wall time rather than a
+measurement (the code says so rather than pretending to precision it does not
+have).
 
 `original` and `mutated` are the two operands `diff` is assembled from. They
 are carried separately so a reader that wants the delta never has to parse a
