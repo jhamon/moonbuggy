@@ -435,6 +435,13 @@ def _selection_line(explanation: Explanation) -> str:
             f"{where} runs at import time, so the coverage pass attributes it "
             f"to no single test and the whole suite is selected ({count})"
         )
+    if explanation.selection == "import_time":
+        return (
+            f"{where} sits in a function body the coverage pass saw execute "
+            f"only at import time, so it is attributed to no single test and "
+            f"the whole suite is selected ({count}); the mutant is measured on "
+            "a cold re-import, where that call happens again"
+        )
     if count == 0:
         return f"the coverage pass saw no test execute {where}"
     return (

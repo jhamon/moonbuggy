@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
@@ -87,13 +87,12 @@ _PLAIN_ASSERT = ("--assert=plain",)
 # union because `run_one` and `_plan` settle mutants to them directly -- a
 # suppressed mutant and one no test reaches are both decided here, before any
 # process starts, so forkserver never produces either. UNAPPLIED stays in the
-# union too, and
-# that is not an oversight: `_run_forked_batch` builds a Result straight from
-# `run_warm_batch`'s statuses with no filtering, unlike `run_session`, which
-# scrubs every UNAPPLIED via `_rerun_unapplied` before a Result is built (see
-# the asymmetry documented on forkserver.Status). That gap is real and
-# pre-existing; this alias names what can actually reach a Result rather than
-# typing the bug away.
+# union as a belt-and-braces honesty: both warm paths are now supposed to
+# scrub it (`run_session` via `_rerun_unapplied`, `_run_forked_batch` via the
+# shared `_rerun_cold`; see the contract documented on forkserver.Status), so
+# no UNAPPLIED should ever reach a Result -- but an alias that claimed
+# otherwise would type away the one status whose presence means an internal
+# contract broke, rather than letting it surface.
 ResultStatus = Status | Literal["SKIPPED", "NO_COVERAGE"]
 
 
@@ -197,9 +196,9 @@ def run_mutants(
     Returns:
         a list of :class:`Result`, one per mutant, in the input order. Each
         status is one of KILLED, KILLED_BY_ERROR, SURVIVED, TIMEOUT,
-        SUSPICIOUS, SKIPPED or NO_COVERAGE -- plus UNAPPLIED on the warm-batch
-        path, which unlike `run_session` does not scrub it (see
-        :data:`ResultStatus`).
+        SUSPICIOUS, SKIPPED or NO_COVERAGE; UNAPPLIED never reaches a
+        Result -- `_run_forked_batch` scrubs it coldly, exactly as
+        `run_session` does (see :func:`_rerun_cold`).
     """
     project_dir = Path(project_dir)
     python = python or sys.executable
@@ -270,7 +269,11 @@ def _run_forked_batch(
         # Warm path first: one host imports the suite, grandchildren mutate in
         # place. Falls back to cold forks if the host dies or any mutation
         # cannot be applied in place -- never silently, since an unapplied
-        # mutation reports a false SURVIVED.
+        # mutation reports a false SURVIVED. Import-time-only mutants always
+        # refuse in place (see `_apply_in_place`), so the UNAPPLIED statuses
+        # they produce are scrubbed into cold forks rather than leaked into
+        # results -- the same contract `run_session`'s `_rerun_unapplied`
+        # already honours.
         tails: list[str | None] = [None] * len(to_run)
         statuses = forkserver.run_warm_batch(
             project_dir,
@@ -292,6 +295,20 @@ def _run_forked_batch(
                 child_output_tail=cold_tails,
             )
             tails = cold_tails
+        else:
+            # Same scrub, same tails contract: the cold rerun's captured
+            # output must land in the batch's tails list, keyed by the same
+            # job index, or a KILLED_BY_ERROR cold rerun loses its evidence.
+            tail_map: dict[int, str | None] = dict(enumerate(tails))
+            statuses = _rerun_cold(
+                project_dir,
+                jobs_for_fork,
+                statuses,
+                timeout,
+                concurrency,
+                tails=tail_map,
+            )
+            tails = [tail_map[i] for i in range(len(to_run))]
         # Wall clock is shared across concurrent children, so per-mutant duration
         # is an average rather than a measurement. Recorded as such instead of
         # pretending to a precision forking does not allow.
@@ -919,26 +936,85 @@ def _rerun_unapplied(
 
     profiler.note("rerun_cold", len(retry))
     with profiler.span("cold fallback"):
-        forkserver.warm_up()
-        cold_tails: list[str | None] = [None] * len(retry)
-        cold = forkserver.run_batch(
-            project_dir,
-            [jobs[index] for index in retry],
-            timeout,
-            _apply_in_child,
-            max(1, (os.cpu_count() or 2) - 1),
-            extra_args,
-            child_output_tail=cold_tails,
+        statuses = _rerun_cold(
+            project_dir, jobs, statuses, timeout, extra_args=extra_args, tails=tails
         )
+
+    for index in retry:
+        if on_result is not None:
+            _, mutant, selected = state["plan"]["to_run"][index]
+            # The rerun's own tail, not the failed swap's: the swap produced
+            # no child output, so the honest evidence is what the cold fork
+            # printed (None when it said nothing).
+            on_result(
+                _result_for(
+                    mutant,
+                    statuses[index],
+                    selected,
+                    child_output_tail=(tails or {}).get(index),
+                )
+            )
+    return statuses
+
+
+def _rerun_cold(
+    project_dir: str | os.PathLike[str],
+    jobs: list[Job],
+    statuses: list[Status],
+    timeout: float,
+    concurrency: int | None = None,
+    extra_args: Iterable[str] = (),
+    tails: dict[int, str | None] | None = None,
+) -> list[Status]:
+    """Replace every UNAPPLIED status by a cold fork's verdict for that mutant.
+
+    The shared implementation of the UNAPPLIED contract: a status the warm
+    host could not produce -- `codeswap` refused the in-place mutation, or the
+    mutant is an import-time-only body the swap cannot reach -- is a request
+    to re-measure in a process that imports the module from mutated source.
+    Both callers (`_rerun_unapplied` on the warm-session path and
+    `_run_forked_batch` on the warm-batch one) must scrub, or UNAPPLIED
+    reaches a `Result` and a user sees a status with no meaning.
+
+    Args:
+        project_dir: the project root.
+        jobs: the ``(mutant, selected_tests)`` pairs, in status order.
+        statuses: the warm path's statuses, some possibly UNAPPLIED.
+        timeout: seconds before one mutant is called TIMEOUT.
+        concurrency: how many cold forks to run at once; defaults to one per
+            core but one, matching `_rerun_unapplied`'s historical choice.
+        extra_args: pytest arguments every cold run shares.
+        tails: the run's index -> captured-output map, updated in place with
+            what each cold rerun captured, so the final results carry the
+            rerun's evidence rather than the failed swap's (which is none).
+            None when the caller does not track tails.
+
+    Returns:
+        A copy of `statuses` with every UNAPPLIED replaced by a real one.
+    """
+    retry = [index for index, status in enumerate(statuses) if status == "UNAPPLIED"]
+    if not retry:
+        return statuses
+
+    if concurrency is None:
+        concurrency = max(1, (os.cpu_count() or 2) - 1)
+    forkserver.warm_up()
+    cold_tails: list[str | None] = [None] * len(retry)
+    cold = forkserver.run_batch(
+        project_dir,
+        [jobs[index] for index in retry],
+        timeout,
+        _apply_in_child,
+        concurrency,
+        extra_args,
+        child_output_tail=cold_tails,
+    )
 
     statuses = list(statuses)
     for index, status, tail in zip(retry, cold, cold_tails, strict=True):
         statuses[index] = status
         if tails is not None:
             tails[index] = tail
-        if on_result is not None:
-            _, mutant, selected = state["plan"]["to_run"][index]
-            on_result(_result_for(mutant, status, selected, child_output_tail=tail))
     return statuses
 
 
@@ -1014,6 +1090,17 @@ def _plan(
         if mutant.suppressed:
             results[index] = Result(mutant, "SKIPPED", 0, 0.0)
             continue
+
+        if linemap.selection_reason(mutant) == "import_time":
+            # A function body the coverage pass saw execute only at import
+            # time. Selection widens it (see `select_for`), and the flag rides
+            # the mutant into the warm host's grandchild, where
+            # `_apply_in_place` refuses it: the `__code__` swap cannot re-run
+            # a call that already happened, and applying it anyway would
+            # report a false SURVIVED. The refusal lands as UNAPPLIED, which
+            # both warm paths scrub into the cold forks that re-import the
+            # module from mutated source and measure the import for real.
+            mutant = replace(mutant, import_time_only=True)
 
         selected = sorted(linemap.select_for(mutant))
 
@@ -1260,6 +1347,20 @@ def _apply_in_place(mutant: Mutant) -> None:
     from pathlib import Path
 
     from .codeswap import SwapFailed, apply_in_place, module_at
+
+    if mutant.import_time_only:
+        # Deliberately before any attempt to apply: for a plain function the
+        # swap below would SUCCEED -- the live function object is right there
+        # -- and the mutation would still change nothing, because the
+        # import-time call that gives this line its effect already happened
+        # before the host imported the suite. A silent no-op reads as a false
+        # SURVIVED, so this refuses and the parent sends the mutant cold, to
+        # the import hook that re-imports the module from mutated source and
+        # re-runs the import (#129).
+        raise SwapFailed(
+            f"{mutant.module}:{mutant.line} only runs at import time: swapping "
+            "__code__ cannot re-run the call that already happened"
+        )
 
     target = str(Path(mutant.module).resolve())
     module = module_at(target)

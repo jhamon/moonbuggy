@@ -43,6 +43,20 @@ class Mutant:
     function body. Selection has to widen the test set for these: the line->test
     map is built from test-body execution, so a module-level line is attributed
     to no test, and an empty covering set reports a false NO_COVERAGE."""
+    import_time_only: bool = False
+    """True when the mutated line sits in a function body that the coverage
+    pass saw execute only before any test began -- a helper a class decorator
+    calls at import, say. Set at plan time from the line map, not at
+    generation: whether a body runs at import is a property of the run, not of
+    the source. Selection widens these to the whole suite exactly like
+    `module_level` (the same unattributable-line argument, one level down),
+    and the warm path refuses to apply them: the `__code__` swap cannot re-run
+    a call that already happened, and a mutation that quietly does not apply
+    is a false SURVIVED. The cold fallback re-imports the module from mutated
+    source, which re-runs the import-time call and produces a real verdict.
+
+    Not serialised into results records: it is an internal routing fact, not
+    a property of the mutant a reader would act on."""
 
     logging_call: bool = False
     """True when the mutation sits inside the arguments of a logging call, as
