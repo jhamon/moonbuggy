@@ -43,6 +43,7 @@ from .forkserver import (
     Job,
     Status,
     WarmSessionEvidence,
+    _with_signal_note,  # noqa: PLC2701  # private-by-convention, shared tail text
 )
 from .inmemory import install
 from .killreason import (
@@ -525,6 +526,15 @@ def _run_pytest(
         return "KILLED", None
     if proc.returncode == TESTS_ERRORED:
         return "KILLED_BY_ERROR", _child_output_tail(stderr, stdout)
+    if proc.returncode < 0:
+        # subprocess encodes a signal death as returncode == -N. pytest never
+        # got to its own exit code, which is exactly the shape the fork paths
+        # see as an empty payload -- SUSPICIOUS, plus the signal named in the
+        # evidence tail (#125). `_kill`'s own SIGTERM/SIGKILL arrives via the
+        # TimeoutExpired branch above, so a signal here came from outside.
+        return "SUSPICIOUS", _with_signal_note(
+            _child_output_tail(stderr, stdout), -proc.returncode
+        )
     # pytest could not complete: collection error, internal error, usage error,
     # or nothing collected. Not a clean kill, which is what SUSPICIOUS is for.
     return "SUSPICIOUS", _child_output_tail(stderr, stdout)

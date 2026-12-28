@@ -1597,12 +1597,15 @@ def _fork_grandchildren(
 
         for pid, (index, read_fd, deadline, forked_at, taps) in list(running.items()):
             try:
-                waited, _ = os.waitpid(pid, os.WNOHANG)
+                waited, raw_status = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
                 waited = pid
+                raw_status = 0
             if waited == pid:
                 status, test_seconds = _status_from(read_fd)
                 tail = taps.take() if status in _TAIL_STATUSES else None
+                if status in _TAIL_STATUSES:
+                    tail = _with_signal_note(tail, raw_status)
                 statuses[index] = status
                 if tails is not None:
                     tails[index] = tail
@@ -1896,16 +1899,18 @@ def run_batch(
 
         for pid, (index, read_fd, deadline, taps) in list(running.items()):
             try:
-                waited, _ = os.waitpid(pid, os.WNOHANG)
+                waited, raw_status = os.waitpid(pid, os.WNOHANG)
             except ChildProcessError:
                 waited = pid
+                raw_status = 0
             if waited == pid:
                 status, _ = _status_from(read_fd)
                 statuses[index] = status
                 if child_output_tail is not None:
-                    child_output_tail[index] = (
-                        taps.take() if status in _TAIL_STATUSES else None
-                    )
+                    tail = taps.take() if status in _TAIL_STATUSES else None
+                    if status in _TAIL_STATUSES:
+                        tail = _with_signal_note(tail, raw_status)
+                    child_output_tail[index] = tail
                 os.close(read_fd)
                 del running[pid]
             elif time.monotonic() > deadline:
@@ -1941,9 +1946,10 @@ def _parent(
             if waited == pid:
                 status, _ = _status_from(read_fd)
                 if child_output_tail is not None:
-                    child_output_tail[0] = (
-                        taps.take() if status in _TAIL_STATUSES else None
-                    )
+                    tail = taps.take() if status in _TAIL_STATUSES else None
+                    if status in _TAIL_STATUSES:
+                        tail = _with_signal_note(tail, raw_status)
+                    child_output_tail[0] = tail
                 return status
             if time.monotonic() > deadline:
                 _kill(pid)
@@ -2233,6 +2239,72 @@ class _ChildTaps:
         if out:
             parts.append("[stdout]\n" + out)
         return "\n".join(parts)
+
+
+# ── Signal notes (#125) ─────────────────────────────────────────────────────
+# A child killed by a signal never writes its payload -- an empty pipe is all
+# `_status_from` sees, and it can only answer SUSPICIOUS. The wait status the
+# reaping waitpid returns DOES name the signal, so the reap site turns it into
+# one labelled line appended to the evidence tail that already travels with
+# SUSPICIOUS/TIMEOUT/KILLED_BY_ERROR. Deliberately tail text, not a new
+# killreason token and not a new JSONL field: the killreason vocabulary is a
+# frozen contract (docs/contracts/killreason-v1.md) and the tail is documented
+# diagnostic evidence, so the signal reaches the reader through a channel that
+# already exists on record schema 5.
+
+
+def _signal_note(signum: int) -> str:
+    """The one-line note that names the signal that killed a child.
+
+    Args:
+        signum: the signal number, as `os.WTERMSIG` reports it (or the
+            negated `returncode` the subprocess path sees).
+
+    Returns:
+        a ``[signal]`` line in the tail's own heading style, so `explain`
+            and any reader of the JSONL tail see it alongside the stream
+            sections it annotates.
+    """
+    return f"[signal] terminated by {signal.Signals(signum).name} ({signum})"
+
+
+def _note_from_waitstatus(raw_status: int) -> str | None:
+    """The signal note for a reaped child's wait status, or None.
+
+    Args:
+        raw_status: the second element `os.waitpid` returned, not yet
+            decoded.
+
+    Returns:
+        `_signal_note` when the child died from a signal, None when it
+            exited -- an exit code is already visible to `_status_from`, so
+            there is nothing to add.
+    """
+    if os.WIFSIGNALED(raw_status):
+        return _signal_note(os.WTERMSIG(raw_status))
+    return None
+
+
+def _with_signal_note(tail: str | None, raw_status: int) -> str | None:
+    """Append the signal note to an evidence tail.
+
+    The note goes LAST, not first: `moonbuggy show` prints the tail's final
+    lines, and a full-size tail would scroll a leading note off exactly the
+    screen a reader is looking at.
+
+    Args:
+        tail: the captured tail as `_ChildTaps.take` built it, or None when
+            the child wrote nothing.
+        raw_status: the reaped wait status.
+
+    Returns:
+        the tail with the `[signal]` line appended, the note alone when the
+            child died silently, or the unchanged tail when it exited.
+    """
+    note = _note_from_waitstatus(raw_status)
+    if note is None:
+        return tail
+    return f"{tail}\n{note}" if tail else note
 
 
 def _write_all(fd: int, payload: bytes) -> None:
