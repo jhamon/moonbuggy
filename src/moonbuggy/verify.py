@@ -269,9 +269,10 @@ class Explanation:
 
     selection: str
     """How that set was arrived at: `coverage` (tests the instrumented pass
-    saw execute the line), `module_level` (an import-time line, which widens to
-    the whole suite) or `suppressed` (a `# moonbuggy: skip` marker, or a mutation
-    inside a logging call the run did not ask for, so nothing runs)."""
+    saw execute the line), `module_level` (an import-time line, which widens
+    to the tests that can observe it) or `suppressed` (a `# moonbuggy: skip`
+    marker, or a mutation inside a logging call the run did not ask for, so
+    nothing runs)."""
 
     flaky: tuple[str, ...] = ()
     """Selected tests that disagreed with themselves between unmutated runs.

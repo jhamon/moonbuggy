@@ -617,7 +617,7 @@ def run_session(
                     # ran is the suite the map was built from. The recorder's
                     # live node ids are unioned in anyway: a test that exists
                     # but covers nothing measured still belongs in the set
-                    # `all_tests()` widens module-level mutants to, exactly
+                    # `all_tests()` is the last-resort widen for, exactly
                     # as read_coverage_data unions them on the fresh path.
                     state["linemap"] = stored_map.augment_with(evidence["runs"][0])
                 check_selection_is_runnable(project_dir, state["linemap"].all_tests())
