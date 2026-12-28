@@ -204,6 +204,11 @@ the classic. Practically it means your suite would notice, since it would hang.
 If your suite is fast, lowering `--timeout` makes these cheap. If your suite is
 genuinely slow, raise it, or `# moonbuggy: skip` the line.
 
+The deadline is per child. `duration` values summed across records (or a
+profiler's in-child execution figure) can exceed `--timeout` simply because
+children ran concurrently — see [Reading the output](reading-the-output.md)
+for what `duration` measures.
+
 ## Everything is `NO_COVERAGE`
 
 No test executes those lines at all. The coverage map is empty or nearly so.
