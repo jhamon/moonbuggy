@@ -11,8 +11,6 @@ These tests build :class:`~moonbuggy.coverage_pass.LineMap` objects directly --
 no subprocess, no coverage pass -- so they run in the default (non-slow) suite.
 """
 
-from pathlib import Path
-
 import pytest
 
 from moonbuggy.coverage_pass import LineMap, _bound_names_at
@@ -116,7 +114,9 @@ def test_a_statement_that_binds_nothing_widens_only_to_module_touchers(tmp_path)
         {"pkg/deco.py": {5: ["tests/test_deco.py::test_scaled"]}},
         tests=["tests/test_deco.py::test_scaled", "tests/test_far.py::test_far"],
         files={
-            "pkg/deco.py": "import functools\n\n\n@functools.wraps(None)\ndef f():\n    pass\n",
+            "pkg/deco.py": (
+                "import functools\n\n\n@functools.wraps(None)\ndef f():\n    pass\n"
+            ),
             "tests/test_far.py": "import pkg\n",
         },
     )
