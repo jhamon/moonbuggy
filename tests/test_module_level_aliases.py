@@ -25,7 +25,13 @@ it came from.
 """
 
 import pytest
-from support import assert_no_traceback, moonbuggy, status_of_mutation, write_project
+from support import (
+    assert_no_traceback,
+    moonbuggy,
+    mutation_record,
+    status_of_mutation,
+    write_project,
+)
 
 pytestmark = pytest.mark.slow
 
@@ -97,6 +103,47 @@ def test_a_mutated_module_level_constant_is_seen_through_a_from_import(tmp_path)
     assert status_of_mutation(project, "LIMIT = 3 + 4", "LIMIT = 3 - 4") == "KILLED", (
         "the test holds its own reference to LIMIT, taken at import time, so "
         "rebinding it in pkg.core alone leaves the test checking the original"
+    )
+
+
+def test_a_module_level_constant_gets_a_verdict_on_a_large_suite(tmp_path):
+    """#128: a module-level constant must not time out on a big suite.
+
+    Selection used to widen a module-level mutant to the whole suite, which on
+    a real project (13,875 tests in the report) cannot finish inside the
+    default --timeout, so every constant died as a TIMEOUT that reads like an
+    infinite-loop finding. Here 150 filler tests that never touch the constant
+    stand in for the reporter's suite: the mutant must be measured, and it must
+    be measured by running the tests that can observe it rather than all of
+    them.
+    """
+    fillers = "\n\n".join(
+        f"def test_filler_{i}():\n    assert 2 + 2 == 4\n" for i in range(150)
+    )
+    project = write_project(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/core.py": (
+                "_MAX_TAGS = 20\n\n\ndef tag_limit():\n    return _MAX_TAGS\n"
+            ),
+            "test_pkg.py": (
+                "import pkg.core\n\n"
+                "def test_tag_limit():\n"
+                "    assert pkg.core.tag_limit() == 20\n"
+            ),
+            "test_fillers.py": fillers + "\n",
+        },
+    )
+
+    proc = moonbuggy("--timeout", "30", cwd=project)
+
+    assert_no_traceback(proc)
+    assert proc.returncode in (0, 1), proc.stderr
+    record = mutation_record(project, "_MAX_TAGS = 20", "_MAX_TAGS = 21")
+    assert record["status"] in {"KILLED", "SURVIVED"}, record
+    assert record["tests_run"] < 151, (
+        "the module-level mutant ran the whole suite: the whole-suite widen is back"
     )
 
 

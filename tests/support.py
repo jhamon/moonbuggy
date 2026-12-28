@@ -89,6 +89,22 @@ def status_of(project, id_fragment):
     return matches[0]["status"]
 
 
+def mutation_record(project, original, mutated):
+    """The full record of the mutant that rewrites `original` as `mutated`.
+
+    Same diff keying as `status_of_mutation`, for assertions that need more
+    than the status -- `tests_run`, say, when the claim is about selection
+    width rather than the verdict.
+    """
+    wanted = f"- {original}\n+ {mutated}"
+    matches = [r for r in records(project) if r["diff"] == wanted]
+    assert len(matches) == 1, (
+        f"expected exactly one mutant rewriting {original!r} as {mutated!r}; "
+        f"found {[r['diff'] for r in matches]}"
+    )
+    return matches[0]
+
+
 def status_of_mutation(project, original, mutated):
     """The status of the mutant that rewrites `original` as `mutated`.
 
