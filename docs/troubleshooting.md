@@ -160,7 +160,10 @@ may be wrong.
 
 **The mutant's process died without an exit code.** Usually a test that calls
 `os._exit()`, or a mutation that makes the code under test do so. There is no
-exit code to read, so there is no status to give.
+exit code to read, so there is no status to give. When the death was a signal,
+the record says which one: the captured child output that travels with a
+`SUSPICIOUS` record ends with a line like `[signal] terminated by SIGSEGV (11)`,
+and `moonbuggy show` prints it in the `output` section.
 
 ### macOS: the child segfaults after fork
 
