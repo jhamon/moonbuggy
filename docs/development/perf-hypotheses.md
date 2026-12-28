@@ -3411,3 +3411,77 @@ hypothesis for this register; it is an architecture proposal.
 merge (already armed), plus periodic re-profiling only after any
 architecture-level change lands. No H47+ entries until then.
 
+## H47 — ctrace forcing cost on 3.14 (externally forced by PR #135)
+
+Externally forced, not registered: PR #135 (`d1ca024`) fixes #122 by
+forcing `COVERAGE_CORE=ctrace` on every instrumented child when the
+interpreter is 3.14+ and the caller has not chosen a core
+(`coverage_pass.coverage_core_env()`). On 3.14 the `sysmon` default
+under pytest-cov per-test contexts records a line only for the first
+test that runs it — the map under-counts covering tests (201 vs 577 on
+moonbuggy's own suite) and mutants report false SURVIVED. The forcing
+is therefore a correctness requirement, not a perf choice; this entry
+records its cost and closes the mitigation question.
+
+### Measurement (3.14.7, /tmp/mb-pr135 worktree, `scratch/ab_core.py`)
+
+One instrumented coverage pass over moonbuggy's own suite
+(`pytest tests --cov=src/moonbuggy --cov-context=test`):
+
+| core | wall (QA, full 874) | wall (re-run, 703 after `slow` deselect) |
+|------|--------------------:|------------------------------------------|
+| sysmon | 6.8 s | 7.39 s |
+| ctrace | 11.3 s | 9.95 s |
+
+Same sign both runs: +66% (QA, full suite) / +35% (re-run,
+slow-deselected) on the pass. 1000-test synthetic project: 1.15 s →
+1.69 s (QA).
+
+### Scope of the cost — already bounded twice
+
+1. **Version-gated.** `coverage_core_env()` returns `{}` on <3.14.
+2. **Cache-gated.** The baseline coverage pass is skipped entirely on a
+   linemap-cache hit (runner.py:573), and the warm session's
+   instrumented run drops the core override the same way
+   (`env_updates=None if stored_map is not None else
+   coverage_core_env()`). The forcing cost is paid only on cache-miss
+   campaigns — i.e. once per source change, not per run. The H43 cache
+   already banks it.
+3. **Not per-mutant.** Mutant runs are uninstrumented; unaffected.
+
+Residual recurring exposure: one instrumented pass per cache-miss
+campaign on 3.14, +2.5–4.5 s wall. Against a multi-minute campaign that
+is a low-single-digit percentage, version-specific.
+
+### Mitigations considered
+
+- **Force ctrace only when per-test contexts are on:** already the de
+  facto design — moonbuggy's linemap always needs per-test contexts, so
+  the forcing is unconditional on 3.14 and the caller's explicit
+  `COVERAGE_CORE` always wins. Adding a contexts flag would create a
+  config surface that can silently reintroduce #122 if toggled wrong,
+  for zero measured savings. Rejected.
+- **Parallelize the baseline pass chunks:** reopens the closed register
+  for a bounded, version-specific, cache-miss-only cost below every
+  attack threshold the register has used. Rejected for now; candidate
+  for a future round only if 3.14 becomes the primary dev/gate
+  interpreter.
+- **Caching:** already landed (H43, PR #115) — it is the reason the
+  cost is one-time per source change.
+
+### Ratchet check
+
+`scripts/bench_ci.py` resolves the interpreter as `MB_PYTHON` or
+`sys.executable`; the gate host and the dev `.venv` are 3.12.13, where
+`coverage_core_env()` is a no-op. **No perf-bench ratchet update
+needed.** If a gate host ever moves to 3.14, its baseline re-primes on
+host change by design — do that deliberately and record the row, rather
+than tuning ratchets around the forcing.
+
+### Verdict: measured, closed — accept the cost
+
+The +66% instrumented-pass cost on 3.14 is the measured price of a
+correctness fix (#122), it is version-gated, cache-gated to once per
+source change, and excluded from per-mutant work. No mitigation change
+is warranted; no register hypothesis is opened.
+
