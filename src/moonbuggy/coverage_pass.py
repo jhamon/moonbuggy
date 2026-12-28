@@ -163,6 +163,28 @@ class LineMap:
         )
 
 
+def coverage_core_env() -> dict[str, str]:
+    """Environment overrides for one instrumented child process.
+
+    On Python 3.14 coverage defaults to its ``sysmon`` core, which, under
+    pytest-cov's per-test contexts, records a line only for the first test
+    that runs it. Every other covering test is then missing from the map, so
+    mutants on that line run too few tests and report a false SURVIVED. The
+    ``ctrace`` core, the default before 3.14, records them all.
+
+    The result is for a forked or spawned child's environment only; nothing
+    here writes ``os.environ``. It is empty when the caller already chose a
+    core with ``COVERAGE_CORE`` (their choice stands) and on versions whose
+    default core is unaffected.
+
+    Returns:
+        Variables to add to the environment of one instrumented child.
+    """
+    if sys.version_info < (3, 14) or os.environ.get("COVERAGE_CORE"):
+        return {}
+    return {"COVERAGE_CORE": "ctrace"}
+
+
 def run_coverage_pass(
     project_dir: str | os.PathLike[str],
     source_dir: str | os.PathLike[str],
@@ -197,7 +219,10 @@ def run_coverage_pass(
             # Forking skips a full interpreter startup. Measured at a third of
             # total run time before this change.
             code = forkserver.run_pytest_in_fork(
-                project_dir, args, {"COVERAGE_FILE": str(data_file)}, timeout
+                project_dir,
+                args,
+                {"COVERAGE_FILE": str(data_file), **coverage_core_env()},
+                timeout,
             )
             if code is None:
                 raise CoveragePassError(-1, "coverage pass timed out", "")
@@ -278,6 +303,8 @@ def run_baseline_pass(
             args += list(extra_args)
 
             env = {"COVERAGE_FILE": str(data_file), **baseline.probe_env(outcomes_file)}
+            if index == 0:
+                env.update(coverage_core_env())
             code = _run_pytest(project_dir, args, env, python, timeout)
             if code not in (0, 1, 5):
                 raise CoveragePassError(code, "", "")
@@ -326,6 +353,7 @@ class CoveragePassError(RuntimeError):
 def _env_with_data_file(data_file: str | os.PathLike[str]) -> dict[str, str]:
     env = dict(os.environ)
     env["COVERAGE_FILE"] = str(data_file)
+    env.update(coverage_core_env())
     return env
 
 

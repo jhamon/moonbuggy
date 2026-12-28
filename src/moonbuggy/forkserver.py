@@ -623,6 +623,7 @@ def run_warm_session(
     probes: int = 0,
     on_result: Callable[[int, Status, float], None] | None = None,
     extra_args: Iterable[str] = (),
+    env_updates: dict[str, str] | None = None,
 ) -> WarmSessionOutcome | None:
     """One suite run that both builds the coverage map and warms the process.
 
@@ -652,6 +653,8 @@ def run_warm_session(
         on_result: called as ``(index, status, test_seconds)`` the moment each mutant
             finishes, so a run killed mid-flight has already reported what it knew.
         extra_args: pytest arguments every run shares, including each mutant's.
+        env_updates: variables set only in the warm host's own process, before its
+            instrumented run. The caller's own environment is never modified.
 
     Returns:
         A :class:`WarmSessionOutcome`, or None if the host could not complete --
@@ -677,6 +680,7 @@ def run_warm_session(
             probe_args,
             probes,
             extra_args,
+            env_updates,
         )
 
     os.close(jobs_read)
@@ -739,6 +743,7 @@ def _warm_session_host(
     probe_args: list[str] | None,
     probes: int,
     extra_args: Iterable[str] = (),
+    env_updates: dict[str, str] | None = None,
 ) -> None:
     try:
         os.chdir(project_dir)
@@ -771,6 +776,9 @@ def _warm_session_host(
 
         runs: list[dict[str, str]] = []
         recorder = OutcomeRecorder()
+        # The host is a forked child, so this reaches the instrumented run (and
+        # the grandchildren forked after it) but never the caller's environment.
+        os.environ.update(env_updates or {})
         coverage_began = time.perf_counter()
         pytest.main(cov_args, plugins=[recorder])
         coverage_seconds = time.perf_counter() - coverage_began

@@ -35,7 +35,9 @@ else:
 
 # Bumped whenever the key derivation or the stored shape changes, like
 # CACHE_VERSION in cache.py: an old map is ignored, not misread.
-LINEMAP_CACHE_VERSION = 1
+# Version 2: a map built on CPython 3.14 under coverage's default core recorded
+# only the first test per line, so version-1 files must not be served again.
+LINEMAP_CACHE_VERSION = 2
 
 # Directories whose bytes can change without changing anything the map
 # depends on: version-control bookkeeping, interpreter and tool caches, and
