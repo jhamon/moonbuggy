@@ -88,9 +88,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "or take an entry back out",
     )
     accept.add_argument(
-        "mutant_id",
-        nargs="?",
-        help="the mutant to accept, as printed in `id=...` (omit for --list)",
+        "mutant_ids",
+        nargs="*",
+        help="the mutants to accept, as printed in `id=...` (omit for --list). "
+        "More than one accepts -- or, with --remove, removes -- all of them "
+        "under the same --reason",
+    )
+    accept.add_argument(
+        "--from-stdin",
+        action="store_true",
+        help="read ids from stdin, one per line, instead of the command line, "
+        "so a `jq` filter that selects a pattern of survivors can be piped "
+        "straight in",
     )
     accept.add_argument(
         "--project", default=argparse.SUPPRESS, help="project root (default: cwd)"
@@ -113,7 +122,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--list", action="store_true", help="print the ledger, one line per entry"
     )
     accept.add_argument(
-        "--remove", action="store_true", help="delete this mutant's entry"
+        "--remove", action="store_true", help="delete these mutants' entries"
     )
     accept.set_defaults(command="accept")
     return parser
