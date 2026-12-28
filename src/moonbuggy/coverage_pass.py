@@ -184,14 +184,20 @@ class LineMap:
             return set()
         alternation = "|".join(re.escape(name) for name in sorted(names))
         pattern = re.compile(rf"\b(?:{alternation})\b")
-        referencing: set[str] = set()
+        # One scan per distinct file, not per node id: a parametrised suite
+        # can name the same file tens of thousands of times, and rescanning a
+        # megabyte of text per node id turns selection into the slowest phase
+        # of the run (#128 follow-up measurement at 30k filler tests).
+        by_file: dict[Path, list[str]] = {}
         for node_id in self._tests:
             path = self._test_file(node_id)
-            if path is None:
-                continue
+            if path is not None:
+                by_file.setdefault(path, []).append(node_id)
+        referencing: set[str] = set()
+        for path, node_ids in by_file.items():
             text = self._file_text(path)
             if text is not None and pattern.search(text):
-                referencing.add(node_id)
+                referencing.update(node_ids)
         return referencing
 
     def _test_file(self, node_id: str) -> Path | None:

@@ -3529,3 +3529,50 @@ reports); `make check-oracle`, `check-fast-path`, `check-robustness`,
 new `tests/test_stderr_capture.py` (13 tests, one per guarantee) all pass on
 `b00be2f`. Static gates (mypy --strict, ruff check/format, interrogate,
 pydoclint) green.
+
+## Selection-width fix for module-level mutants (#128, not a register hypothesis)
+
+Externally forced bug fix, recorded here because it is the second-largest
+selection lever after coverage-guided selection itself. Module-level
+mutants widened to the whole suite (their import-time line is attributed
+to no test), so on large suites every constant died as a TIMEOUT inside
+the fixed `--timeout` — 490 of 580 TIMEOUTs in the reporter's run.
+
+### Change
+
+`LineMap.select_for` widens a module-level mutant to the tests that can
+observe the mutated module: every test the map saw execute any of its
+lines, plus test files naming a name the mutated statement binds. The
+whole suite remains the fallback when that union is empty, so the false
+NO_COVERAGE the original widen guarded against stays impossible. The
+correctness direction is preserved: the union can only be *smaller* than
+the old widen, and every test in it either executed the module or names
+its binding — a test that can kill a constant mutant without doing either
+has no mechanism to observe the value.
+
+### Measurement (synthetic: `pkg/core.py` `_MAX_TAGS = 20`, conftest-level
+import so the line is attributed to no test, N filler tests, `--timeout 30`;
+wall = the whole one-mutant campaign, dominated by the coverage pass)
+
+| N fillers | before `tests_run` | after `tests_run` | before wall | after wall |
+|-----------|--------------------|-------------------|-------------|------------|
+| 8,000     | 8,001              | 1                 | 14.7 s      | 13.5 s     |
+| 30,000    | 30,001             | 1                 | 110.8 s     | 95.1 s     |
+
+The mutant's own cost collapses from a full-suite run to a single-test
+run; the campaign walls stay comparable because the one-time coverage
+pass dominates both. One implementation pitfall the measurement caught:
+scanning the test-file text once per node id instead of once per distinct
+file made selection the slowest phase of the run (30k node ids over a
+1 MB file pushed a 30k-test campaign past 300 s) — the per-file grouping
+is load-bearing. At the reporter's 13,875 real tests the before-leg
+exceeds the 30 s default timeout and reads TIMEOUT; the after-leg runs
+the tests that reference the constant.
+
+### Verdict: accepted — landed as the #128 fix
+
+Correctness-gated: `tests/test_module_level_selection.py` pins the union,
+the no-signal fallback, and the bound-name shapes;
+`tests/test_runner.py`'s module-level invariant now asserts
+`0 < tests_run <= total` with at least one narrowed mutant; the e2e
+large-suite test asserts KILLED/SURVIVED with `tests_run < total`.
