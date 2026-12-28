@@ -18,7 +18,6 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
-from pathlib import Path
 from typing import cast
 
 import pytest
@@ -136,7 +135,7 @@ def test_the_plan_flags_the_mutant_and_widens_its_selection(tmp_path):
     plan = _plan(tmp_path, [TEST], linemap, None)
 
     assert plan["results"] == {}
-    (index, mutant, selected), = plan["to_run"]
+    ((index, mutant, selected),) = plan["to_run"]
     assert index == 0
     assert mutant.import_time_only
     assert sorted(selected) == [
@@ -150,7 +149,7 @@ def test_an_unflagged_mutant_is_not_flagged(tmp_path):
 
     plan = _plan(tmp_path, [OTHER], linemap, None)
 
-    (_, mutant, _), = plan["to_run"]
+    ((_, mutant, _),) = plan["to_run"]
     assert not mutant.import_time_only
 
 
