@@ -16,9 +16,9 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from . import baseline, forkserver
 from .mutant import Mutant
@@ -32,11 +32,24 @@ class LineEntry(TypedDict):
     tests: list[str]
 
 
+class ImportTimeEntry(TypedDict):
+    """One line the coverage pass saw executed only before any test began.
+
+    Same shape as a :class:`LineEntry` minus the tests, which is the point:
+    there are none. Serialised by :meth:`LineMap.to_dict` so the evidence
+    survives the line-map cache.
+    """
+
+    file: str
+    line: int
+
+
 class LineMapDict(TypedDict):
     """The whole map as plain data. See :meth:`LineMap.to_dict`."""
 
     tests: list[str]
     lines: list[LineEntry]
+    import_time: NotRequired[list[ImportTimeEntry]]
 
 
 class LineMap:
@@ -47,6 +60,7 @@ class LineMap:
         mapping: dict[tuple[str, int], set[str]],
         tests: Iterable[str],
         project_dir: str | os.PathLike[str],
+        import_time: Collection[tuple[str, int]] = (),
     ) -> None:
         self._mapping = mapping
         self._tests = set(tests)
@@ -56,6 +70,12 @@ class LineMap:
         # 560 resolves where 40 would do, at ~18us each. The project root is
         # fixed for this map's whole life, so the answer cannot change.
         self._resolved: dict[str, str] = {}
+        # Lines the coverage pass saw execute only before any test context
+        # started -- a class decorator's helper running at import, say. See
+        # `select_for` for why they widen. Entries are normalised here rather
+        # than trusted: `read_coverage_data` passes resolved paths but
+        # `from_dict` passes whatever the cache file held.
+        self._import_time = {(self._normalise(f), n) for f, n in import_time}
 
     def tests_covering(self, module: str, line: int) -> set[str]:
         """The node ids of tests that executed `line` of `module`."""
@@ -68,15 +88,51 @@ class LineMap:
     def select_for(self, mutant: Mutant) -> set[str]:
         """The tests to run for one mutant.
 
-        Module-level mutants get the whole suite. Their line runs at import
-        time, not inside any test body, so the map attributes it to nothing --
-        and "no covering tests" is indistinguishable from "genuinely uncovered"
-        without this. Running everything is wasteful for a rare case, and
-        wrong-and-fast is not a trade worth making on a silent failure mode.
+        Mutants whose line the map cannot attribute to any test get the whole
+        suite, in either of two ways. A module-level line runs at import time,
+        outside every test body. An import-time-only function body -- a helper
+        a class decorator calls, say -- runs just as early, but statically it
+        looks deferred, and the coverage pass saw it execute only with no test
+        context at all. Either way, "no covering tests" is indistinguishable
+        from "genuinely uncovered", and running everything is the wasteful
+        side of the trade this map always takes: a spurious extra test costs
+        time, a missing one is a false finding.
         """
         if mutant.module_level:
             return self.all_tests()
-        return self.tests_covering(mutant.module, mutant.line)
+        covering = self.tests_covering(mutant.module, mutant.line)
+        if covering or not self._executed_at_import(mutant):
+            return covering
+        return self.all_tests()
+
+    def selection_reason(self, mutant: Mutant) -> str:
+        """Why :meth:`select_for` chose what it chose, as one token.
+
+        The same three answers `moonbuggy verify` reports: ``module_level``
+        for an import-time line outside any function body, ``import_time``
+        for a function body the coverage pass saw execute only at import
+        time, and ``coverage`` for everything else -- including an empty
+        set, which is then a genuine no-coverage rather than an artefact.
+
+        Args:
+            mutant: the mutant whose selection is being explained. Suppression
+                is not decided here: callers settle ``suppressed`` first,
+                because it wins before selection runs at all.
+
+        Returns:
+            One of ``module_level``, ``import_time`` or ``coverage``.
+        """
+        if mutant.module_level:
+            return "module_level"
+        if self._executed_at_import(mutant) and not self.tests_covering(
+            mutant.module, mutant.line
+        ):
+            return "import_time"
+        return "coverage"
+
+    def _executed_at_import(self, mutant: Mutant) -> bool:
+        """Whether the mutant's line ran only before any test context began."""
+        return (self._normalise(mutant.module), mutant.line) in self._import_time
 
     def _normalise(self, module: str) -> str:
         cached = self._resolved.get(module)
@@ -91,13 +147,21 @@ class LineMap:
 
     def to_dict(self) -> LineMapDict:
         """The whole map as plain data, for serialising or inspecting."""
-        return {
+        result: LineMapDict = {
             "tests": sorted(self._tests),
             "lines": [
                 {"file": path, "line": line, "tests": sorted(tests)}
                 for (path, line), tests in sorted(self._mapping.items())
             ],
         }
+        if self._import_time:
+            # Omitted when empty, so a map without import-time evidence
+            # serialises exactly as it did before the field existed.
+            result["import_time"] = [
+                {"file": path, "line": line}
+                for (path, line) in sorted(self._import_time)
+            ]
+        return result
 
     @classmethod
     def from_dict(
@@ -135,7 +199,20 @@ class LineMap:
             ): set(entry["tests"])
             for entry in data["lines"]
         }
-        return cls(mapping, data["tests"], project_dir)
+        # Absent rather than empty in maps serialised before import-time
+        # evidence existed; the line-map cache's version bump makes a payload
+        # without the field stale anyway, but from_dict reads what it is given.
+        import_time: list[ImportTimeEntry] = data.get("import_time", [])
+        entries = [
+            (
+                entry["file"]
+                if Path(entry["file"]).is_absolute()
+                else str(root / entry["file"]),
+                entry["line"],
+            )
+            for entry in import_time
+        ]
+        return cls(mapping, data["tests"], project_dir, entries)
 
     def augment_with(self, known_tests: Iterable[str]) -> "LineMap":
         """A copy of this map with `known_tests` unioned into the test set.
@@ -160,6 +237,7 @@ class LineMap:
                 t for t in known_tests if "::" in t and not t.endswith("::<collection>")
             },
             self._project_dir,
+            self._import_time,
         )
 
 
@@ -412,6 +490,7 @@ def read_coverage_data(
 
     mapping: dict[tuple[str, int], set[str]] = {}
     tests: set[str] = set()
+    import_time: set[tuple[str, int]] = set()
     for filename in data.measured_files():
         resolved = str(Path(filename).resolve())
         for line, contexts in data.contexts_by_lineno(filename).items():
@@ -423,6 +502,17 @@ def read_coverage_data(
             if covering:
                 mapping.setdefault((resolved, line), set()).update(covering)
                 tests.update(covering)
+            else:
+                # Executed, but with no test context at all -- pytest-cov runs
+                # with the empty context until the first test starts, so this
+                # is an import-time execution: a class decorator's helper, a
+                # module statement, a collection-time call. Recorded as its
+                # own fact rather than dropped: "no test executed this line"
+                # is false for these, and the difference is what keeps a
+                # decorator body from reading as dead code (#129). Class-body
+                # and module statements land here too; `module_level` already
+                # widens those, so the extra evidence is redundant, not wrong.
+                import_time.add((resolved, line))
 
     # Union rather than replacement: the recorder knows which tests ran, the
     # contexts know which touched the source. Selection's stated bias is
@@ -432,4 +522,4 @@ def read_coverage_data(
     tests.update(
         t for t in known_tests if "::" in t and not t.endswith("::<collection>")
     )
-    return LineMap(mapping, tests, project_dir)
+    return LineMap(mapping, tests, project_dir, import_time)

@@ -52,11 +52,11 @@ CHILD_CRASHED = 70
 # UNAPPLIED is meant to stay internal: it means the warm host's grandchild
 # could not swap the mutation into an already-imported module, and the
 # caller is supposed to retry that job coldly rather than report it.
-# `run_warm_session`'s caller does exactly that (runner._rerun_unapplied
-# scrubs every UNAPPLIED before building a Result). `run_warm_batch`'s
-# caller (runner._run_forked_batch) does not -- it builds a Result straight
-# from the returned statuses with no filtering -- so UNAPPLIED can reach a
-# Result on that path today. Pre-existing gap, not introduced or fixed here.
+# Both warm callers do exactly that: runner._rerun_unapplied scrubs every
+# UNAPPLIED before building a Result on the warm-session path, and
+# runner._rerun_cold does the same for runner._run_forked_batch -- which
+# shares the helper precisely so no caller can leak a status that has no
+# meaning to a reader.
 #
 # KILLED_BY_ERROR is a kill like KILLED -- the mutation was noticed -- but the
 # tests errored out rather than objecting. `moonbuggy.killreason` explains why

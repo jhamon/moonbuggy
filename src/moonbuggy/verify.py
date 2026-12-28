@@ -269,9 +269,11 @@ class Explanation:
 
     selection: str
     """How that set was arrived at: `coverage` (tests the instrumented pass
-    saw execute the line), `module_level` (an import-time line, which widens to
-    the whole suite) or `suppressed` (a `# moonbuggy: skip` marker, or a mutation
-    inside a logging call the run did not ask for, so nothing runs)."""
+    saw execute the line), `module_level` (an import-time line, which widens
+    to the whole suite), `import_time` (a function body the pass saw execute
+    only at import time, which widens the same way and is measured coldly) or
+    `suppressed` (a `# moonbuggy: skip` marker, or a mutation inside a logging
+    call the run did not ask for, so nothing runs)."""
 
     flaky: tuple[str, ...] = ()
     """Selected tests that disagreed with themselves between unmutated runs.
@@ -455,7 +457,7 @@ def explain(
             selection = "suppressed"
         else:
             selected = tuple(sorted(linemap.select_for(mutant)))
-            selection = "module_level" if mutant.module_level else "coverage"
+            selection = linemap.selection_reason(mutant)
         key: str | None = None
         cached: CacheRecord | None = None
         if cache is not None:

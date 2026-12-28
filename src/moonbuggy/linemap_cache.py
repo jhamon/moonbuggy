@@ -37,7 +37,10 @@ else:
 # CACHE_VERSION in cache.py: an old map is ignored, not misread.
 # Version 2: a map built on CPython 3.14 under coverage's default core recorded
 # only the first test per line, so version-1 files must not be served again.
-LINEMAP_CACHE_VERSION = 2
+# Version 3: the map grew import-time evidence (#129); a version-2 file has no
+# such field, and its empty evidence would re-report import-time-only bodies
+# as NO_COVERAGE.
+LINEMAP_CACHE_VERSION = 3
 
 # Directories whose bytes can change without changing anything the map
 # depends on: version-control bookkeeping, interpreter and tool caches, and
@@ -254,13 +257,27 @@ def _is_linemap_dict(value: object) -> "bool":
     lines = value.get("lines")
     if not isinstance(tests, list) or not isinstance(lines, list):
         return False
-    return all(isinstance(test, str) for test in tests) and all(
+    if not all(isinstance(test, str) for test in tests):
+        return False
+    if not all(
         isinstance(entry, dict)
         and isinstance(entry.get("file"), str)
         and isinstance(entry.get("line"), int)
         and isinstance(entry.get("tests"), list)
         and all(isinstance(t, str) for t in entry["tests"])
         for entry in lines
+    ):
+        return False
+    # Optional rather than required: maps serialised before import-time
+    # evidence existed (#129) have no such field, and `from_dict` reads its
+    # absence as "no evidence". Present-but-malformed, though, is corruption
+    # the same way a mangled `lines` entry is.
+    import_time = value.get("import_time", [])
+    return isinstance(import_time, list) and all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("file"), str)
+        and isinstance(entry.get("line"), int)
+        for entry in import_time
     )
 
 
