@@ -134,6 +134,13 @@ grep -E '^(SURVIVED|NO_COVERAGE)' .moonbuggy/results.txt
 Each line carries `key=value` tokens, including `nearest_test=` — the test to
 extend to close that gap.
 
+On macOS, a mutant can also be `SUSPICIOUS` because its test touches a framework
+that segfaults after `fork()` without `exec` — Security.framework (keychain reads
+by `rustls-native-certs`/`security-framework`) or SystemConfiguration (system
+proxy lookup by `urllib.request.getproxies()`). Both have one-line env-var
+workarounds; see [the troubleshooting
+page](docs/troubleshooting.md#macos-the-child-segfaults-after-fork).
+
 Lines are one per mutant and never contain the diff, so they stay grep- and
 awk-friendly. To see a mutant in full:
 
