@@ -153,7 +153,12 @@ missing field.
 **The diff is deliberately not on this line.** One line per mutant is what keeps
 `grep`, `awk` and `wc -l` usable; a multi-line record would break all three.
 Retrieve a diff with `moonbuggy show <id>`, and re-measure one mutant with
-`moonbuggy run <id>`.
+`moonbuggy run <id>`. When the child itself died or hung — `SUSPICIOUS`,
+`TIMEOUT` or `KILLED_BY_ERROR` — `show` also prints what the child said in its
+last moments as a bounded `output` section: the tail of both child streams,
+recorded on the line as `child_output_tail`. That tail is the quickest way to
+see *why* a child crashed; [Troubleshooting](troubleshooting.md) walks through
+the macOS fork segfault it exposes.
 
 ## Re-running one mutant
 
@@ -197,6 +202,13 @@ terminal it prints the block above instead; `--report` overrides either way.
 A mutant a human has accepted as equivalent is annotated with its reason and
 otherwise reported unchanged — the acceptance never alters the verdict or the
 exit code, which is `--fail-on-unexplained`'s job on a full run.
+
+When the same shape of survivor keeps arriving, you do not have to accept them
+one at a time: [Accepting a pattern in one
+step](equivalent-mutants.md#accepting-a-pattern-in-one-step) pipes a whole
+filtered id set through `moonbuggy accept --from-stdin` — one id per line,
+straight out of a `jq` filter — and `moonbuggy accept --help` documents the
+flag and the `--remove` counterpart that un-accepts a mistaken pattern.
 
 ## The verdict trace
 
@@ -504,7 +516,7 @@ lines are stable byte-for-byte for unchanged input.
 
 | key | type | meaning |
 |---|---|---|
-| `schema` | integer | the record schema this line was written in; `4` today |
+| `schema` | integer | the record schema this line was written in; `5` today |
 | `id` | string | `file:line:operator:index` — stable across runs for unchanged source |
 | `status` | string | one of the seven keywords |
 | `file` | string | path relative to the project root |
@@ -523,6 +535,7 @@ lines are stable byte-for-byte for unchanged input.
 | `accepted` | boolean | true when a live entry in the accepted-equivalents ledger covers this mutant |
 | `accept_reason` | string or null | the reason recorded for it, or null |
 | `killreason` | string or null | why a killed mutant died; one of `assertion_failed`, `test_errored`, `execution_crash`, or `flaky_probe`; null for non-kill statuses. Added in schema 4. |
+| `child_output_tail` | string or null | on `SUSPICIOUS`, `TIMEOUT` and `KILLED_BY_ERROR`, the tail of what the child printed on its two streams, each capped at 8 KB and labelled `[stdout]` / `[stderr]`; null otherwise, and null on records written before capture existed. Added in schema 5. |
 
 `original` and `mutated` are the two operands `diff` is assembled from. They
 are carried separately so a reader that wants the delta never has to parse a
@@ -544,7 +557,11 @@ marker, while on a schema-3 line it is that *or* a suppressed logging call, and
 `logging_call` is the discriminator; schema `4` adds `killreason`, which carries
 the stable reason enumeration from :mod:`moonbuggy.killreason` — a record
 written by an older version has `null` here, since no older version could have
-written it. moonbuggy upgrades an older line to today's shape as it reads it, so
+written it; schema `5` adds `child_output_tail`, the captured child output on
+the statuses where a crashed or hung child left evidence behind — evidence,
+never verdict input, and `null` on a record written by an older version, which
+silenced the child's streams rather than capturing them. moonbuggy upgrades an
+older line to today's shape as it reads it, so
 `moonbuggy show` and the human report work on a results file written by an
 older version — but a reader of its own should check the field rather than
 assume, and a line with no `schema` key at all is schema 1 by definition.
@@ -688,7 +705,7 @@ $ moonbuggy export
 | `schema` | the export format version; `1` today. Check it before parsing the rest of the line, exactly as you would `schema` on a record or `trace_schema` on a trace. |
 | `exported` | UTC timestamp of the export itself. |
 | `moonbuggy` | the version that emitted the file. |
-| `record_schema` | the version of the embedded record envelope (`4` today). |
+| `record_schema` | the version of the embedded record envelope (`5` today). |
 | `survival_reason` | why the finding survived, as a closed vocabulary token — `accepted_equivalent`, `logging_noise`, `no_coverage`, `covered_unasserted` — or `null` meaning *not yet classified*. See below. |
 | *(everything else)* | the record, verbatim: `id`, `status`, `original`, `mutated`, `diff`, `nearest_test`, `tests_run`, `killreason`, and the rest of [The JSONL schema](#the-jsonl-schema) table. |
 
