@@ -588,8 +588,8 @@ works the same with it and without it.
 ```{code-block} json
 {
   "schema": 1,
-  "record_schema": 3,
-  "moonbuggy": "0.1.2",
+  "record_schema": 5,
+  "moonbuggy": "0.2.0",
   "total": 84,
   "cached": 71,
   "measured": 13,
