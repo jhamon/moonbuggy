@@ -166,8 +166,13 @@ exit code to read, so there is no status to give.
 
 On macOS a mutant is also `SUSPICIOUS` when its test touches a framework that
 does not survive `fork()` without `exec`. moonbuggy's children are forked, and
-two system libraries crash in exactly that state. The child's stderr is
-discarded, so the only symptom is the `SUSPICIOUS` line itself.
+two system libraries crash in exactly that state. moonbuggy captures the
+child's stderr and stdout on every verdict that carries evidence
+(`SUSPICIOUS`, `TIMEOUT`, `KILLED_BY_ERROR`), so the crash usually explains
+itself: `moonbuggy explain <id>` prints the child's own last lines under
+`output`, and `results.jsonl` carries the same tail as `child_output_tail`
+(always null on a finding record). When the tail is empty, the child really
+said nothing — the `SUSPICIOUS` line is then the only symptom.
 
 **TLS clients that read the keychain.** A test that builds a TLS gRPC channel
 whose Rust layer uses `rustls-native-certs` 0.8 (via `security-framework`)

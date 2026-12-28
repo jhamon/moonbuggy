@@ -85,7 +85,10 @@ usually lies to you.
 exercised, and nothing asserts on what it produces — so the fix is a stronger
 assertion in a test you already have. (Or the mutant is equivalent: the mutated
 program genuinely behaves identically, and no test could tell. See
-[Equivalent mutants](equivalent-mutants.md).)
+[Equivalent mutants](equivalent-mutants.md). Most equivalent mutants arrive in
+shapes, not singles — once you have reviewed a shape once,
+[accepting a pattern in one step](equivalent-mutants.md#accepting-a-pattern-in-one-step)
+accepts every survivor that matches it in a single piped command.)
 
 **`NO_COVERAGE`** means no test was even selected: nothing in your suite
 executes that line, so nothing could have caught the change, and `tests_run` is
@@ -127,7 +130,8 @@ status would not be supportable: a test covering the mutant behaved
 inconsistently between two unmutated runs, or the mutant's process died without
 an exit code (a test called `os._exit`, say). A tool that guessed `KILLED` or
 `SURVIVED` here would produce a status indistinguishable from a real one and
-wrong. See [Troubleshooting](troubleshooting.md).
+wrong. When the child said anything before it died, `moonbuggy explain <id>`
+prints it under `output`; see [Troubleshooting](troubleshooting.md).
 
 ## The plaintext line
 
@@ -571,8 +575,8 @@ works the same with it and without it.
 ```{code-block} json
 {
   "schema": 1,
-  "record_schema": 3,
-  "moonbuggy": "0.1.2",
+  "record_schema": 5,
+  "moonbuggy": "0.2.0",
   "total": 84,
   "cached": 71,
   "measured": 13,
@@ -688,7 +692,7 @@ $ moonbuggy export
 | `schema` | the export format version; `1` today. Check it before parsing the rest of the line, exactly as you would `schema` on a record or `trace_schema` on a trace. |
 | `exported` | UTC timestamp of the export itself. |
 | `moonbuggy` | the version that emitted the file. |
-| `record_schema` | the version of the embedded record envelope (`4` today). |
+| `record_schema` | the version of the embedded record envelope (`5` today). |
 | `survival_reason` | why the finding survived, as a closed vocabulary token — `accepted_equivalent`, `logging_noise`, `no_coverage`, `covered_unasserted` — or `null` meaning *not yet classified*. See below. |
 | *(everything else)* | the record, verbatim: `id`, `status`, `original`, `mutated`, `diff`, `nearest_test`, `tests_run`, `killreason`, and the rest of [The JSONL schema](#the-jsonl-schema) table. |
 

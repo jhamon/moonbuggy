@@ -59,7 +59,7 @@ the export itself contributes:
 | `schema` | export pin (const `1`) | which contract wrote this line |
 | `exported` | export provenance | UTC timestamp of the export |
 | `moonbuggy` | export provenance | emitting tool version |
-| `record_schema` | carried from the record (const `4`) | the embedded envelope's own version |
+| `record_schema` | carried from the record (const `5`) | the embedded envelope's own version |
 | `survival_reason` | reserved in v1.0 (always null); widened in **v1.1** to the survival-reason tokens (null stays valid: not yet classified) | why it survived — see below |
 | *(all other fields)* | the record, verbatim | the mutant and its verdict |
 
