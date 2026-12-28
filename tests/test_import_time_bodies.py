@@ -171,7 +171,13 @@ def test_a_non_flagged_mutant_is_not_refused_early(tmp_path):
 
 
 def test_cold_rerun_replaces_only_the_unapplied(tmp_path, monkeypatch):
-    def fake_run_batch(project_dir, jobs, timeout, apply, concurrency, extra_args=()):
+    def fake_run_batch(
+        project_dir, jobs, timeout, apply, concurrency, extra_args=(), **kwargs
+    ):
+        # `child_output_tail` arrived with #137's captured-stderr plumbing;
+        # the rerun's tails contract is asserted separately.
+        kwargs.pop("child_output_tail", None)
+        assert not kwargs, f"unexpected keyword arguments: {sorted(kwargs)}"
         assert len(jobs) == 1, "only the UNAPPLIED job is re-run"
         return ["KILLED"]
 
