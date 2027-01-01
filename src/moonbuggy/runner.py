@@ -23,13 +23,14 @@ for what a process can decide and :data:`ResultStatus` for what can reach a
 :class:`Result`.
 """
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
@@ -211,22 +212,34 @@ def run_mutants(
     if jobs is None:
         # Leave a core for the parent and whatever else the machine is doing.
         jobs = max(1, (os.cpu_count() or 2) - 1)
-    if use_fork:
-        forkserver.warm_up()
-        return _run_forked_batch(
-            project_dir, mutants, linemap, timeout, cache, jobs, flaky, on_result
-        )
-
-    results = []
     # One collection answers resolvability for every id selection can ask
-    # about. The warm fork path gets the same service from precollect; here
-    # the runs are fresh processes, so the check is its own throwaway pytest.
+    # about, before the path is chosen: the serial path runs fresh processes
+    # and needs its own throwaway pytest, the warm fork path gets the same
+    # service from precollect -- but either way the SAME filter must bound
+    # the selection, or a verdict would depend on --jobs (NO_COVERAGE on one
+    # side of the split, SUSPICIOUS on the other).
     union = linemap.all_tests()
     resolvable = _resolve_ids(project_dir, python, union, timeout)
     if resolvable is not None:
         dropped = sorted(set(union) - resolvable)
         if dropped:
             forkserver.warn_dropped_ids(dropped)
+
+    if use_fork:
+        forkserver.warm_up()
+        return _run_forked_batch(
+            project_dir,
+            mutants,
+            linemap,
+            timeout,
+            cache,
+            jobs,
+            flaky,
+            on_result,
+            resolvable=resolvable,
+        )
+
+    results = []
     for mutant in mutants:
         result = run_one(
             project_dir,
@@ -255,9 +268,18 @@ def _run_forked_batch(
     concurrency: int,
     flaky: Iterable[str] = (),
     on_result: Callable[[Result], None] | None = None,
+    resolvable: frozenset[str] | None = None,
 ) -> list[Result]:
-    """Resolve cache hits and trivial cases first, then fork the rest in parallel."""
-    plan = _plan(project_dir, mutants, linemap, cache, flaky)
+    """Resolve cache hits and trivial cases first, then fork the rest in parallel.
+
+    `resolvable` filters selection before the plan is built, so the cold-fork
+    fallback (`forkserver.run_batch`'s children run plain `pytest.main` with
+    the plan's ids) cannot see an id pytest would refuse -- the warm batch
+    absorbs those in its own precollect, but a fallback run must reach the
+    same verdicts, not SUSPICIOUS for a mutant whose resolvable tests were
+    dragged down by a stale id.
+    """
+    plan = _plan(project_dir, mutants, linemap, cache, flaky, resolvable=resolvable)
     results, keys, to_run = plan["results"], plan["keys"], plan["to_run"]
     if on_result is not None:
         for result in results.values():
@@ -1074,6 +1096,7 @@ def _plan(
     linemap: "LineMap",
     cache: ResultCache | None,
     flaky: Iterable[str] = (),
+    resolvable: frozenset[str] | None = None,
 ) -> Plan:
     """Split mutants into already-answerable and needs-running, before forking.
 
@@ -1086,6 +1109,13 @@ def _plan(
             selecting one of them cannot be given a confident status, so it is
             settled as SUSPICIOUS without being run at all. Running it
             would produce a KILLED or SURVIVED that means nothing.
+        resolvable: the node ids pytest is known to resolve, or None when
+            unknown. Given a set, selection keeps only ids in it -- the same
+            filter `run_one` applies on the serial path, so a mutant whose
+            covering ids have gone stale reads NO_COVERAGE here too instead
+            of handing the fork a selection pytest exits 4 on. Filtering
+            happens before the cache key is taken, so a cached verdict is
+            keyed by the selection that will actually run.
 
     Returns:
         A dict with `results` (index to settled Result), `keys` (index to
@@ -1113,6 +1143,10 @@ def _plan(
             mutant = replace(mutant, import_time_only=True)
 
         selected = sorted(linemap.select_for(mutant))
+        if resolvable is not None:
+            # Same filter, same place in the decision order as `run_one`:
+            # before the flaky check and the cache key.
+            selected = [node_id for node_id in selected if node_id in resolvable]
 
         if flaky.intersection(selected):
             # Deliberately not cached: the reason for this status is the state
@@ -1214,6 +1248,30 @@ def _base_args(project_dir: str | os.PathLike[str]) -> list[str]:
     return ["-q", "-p", "no:cacheprovider", "--rootdir", str(project_dir)]
 
 
+# Bytes of node-id argv one collection subprocess may carry. execve's ARG_MAX
+# counts the arguments AND the environment together -- about 1 MB on macOS --
+# so a coverage map from a very large suite can overflow it outright and raise
+# OSError E2BIG out of subprocess.run. The budget is a small fraction of even
+# the tightest ceiling, so ordinary suites collect in one subprocess and only
+# genuinely enormous ones pay a second.
+ARGV_BUDGET = 128 * 1024
+
+
+def _argv_chunks(ids: list[str], budget: int) -> Iterator[list[str]]:
+    """Split `ids` so each chunk's argv bytes stay within `budget`."""
+    chunk: list[str] = []
+    used = 0
+    for node_id in ids:
+        size = len(node_id.encode()) + 1  # the argv separator is a byte too
+        if chunk and used + size > budget:
+            yield chunk
+            chunk, used = [], 0
+        chunk.append(node_id)
+        used += size
+    if chunk:
+        yield chunk
+
+
 def _resolve_ids(
     project_dir: str | os.PathLike[str],
     python: str,
@@ -1240,8 +1298,8 @@ def _resolve_ids(
     Returns:
         the resolvable ids, or None when the collection itself failed for a
         reason that is not an unresolvable id -- a broken suite, a plugin
-        error -- where filtering would hide a real problem the baseline check
-        is responsible for catching.
+        error, an argument list too big for execve -- where filtering would
+        hide a real problem the baseline check is responsible for catching.
     """
     ids = sorted(set(node_ids))
     if not ids:
@@ -1253,50 +1311,59 @@ def _resolve_ids(
     # when the run ends in that error (the hook sits in the finally block).
     fd, collected_path = tempfile.mkstemp(prefix="moonbuggy-collect-", suffix=".json")
     os.close(fd)
-    command = [
-        python,
-        "-m",
-        "pytest",
-        "--collect-only",
-        "-q",
-        "-p",
-        "no:cacheprovider",
-        "-p",
-        "moonbuggy.collectrec",
-        "--rootdir",
-        str(project_dir),
-        *ids,
-    ]
     env = dict(os.environ, MOONBUGGY_COLLECT_OUT=collected_path)
+    resolved: set[str] = set()
     try:
-        proc = subprocess.run(
-            command,
-            cwd=str(project_dir),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        os.unlink(collected_path)
-        return None
-    if proc.returncode not in (0, 4):
-        # Exit 4 (usage error) is expected here -- it is the not-found
-        # signal, and the recorded file still says what did collect.
-        # Anything else means the suite itself is broken.
-        os.unlink(collected_path)
-        return None
-    try:
-        with open(collected_path) as file:
-            payload = json.load(file)
-        resolved = frozenset(payload["ids"])
-    except (OSError, ValueError, KeyError):
-        resolved = None
+        # The union can be too big for one execve (ARG_MAX bounds argv plus
+        # the environment, ~1 MB on macOS), so the ids go out in chunks that
+        # cannot. Each chunk is one throwaway collection; the answers union.
+        for chunk in _argv_chunks(ids, ARGV_BUDGET):
+            command = [
+                python,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "moonbuggy.collectrec",
+                "--rootdir",
+                str(project_dir),
+                *chunk,
+            ]
+            try:
+                proc = subprocess.run(
+                    command,
+                    cwd=str(project_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired:
+                return None
+            except OSError:
+                # E2BIG and friends: execve refused the process outright.
+                # There is no partial answer to salvage, and inventing one
+                # would mislabel resolvable ids; no filtering is the safe
+                # fallback (the same one a broken suite gets).
+                return None
+            if proc.returncode not in (0, 4):
+                # Exit 4 (usage error) is expected here -- it is the not-found
+                # signal, and the recorded file still says what did collect.
+                # Anything else means the suite itself is broken.
+                return None
+            try:
+                with open(collected_path) as file:
+                    payload = json.load(file)
+                resolved |= frozenset(payload["ids"])
+            except (OSError, ValueError, KeyError):
+                return None
     finally:
-        os.unlink(collected_path)
-    if resolved is None:
-        return None
-    return resolved & frozenset(ids)
+        with contextlib.suppress(OSError):
+            os.unlink(collected_path)
+    return frozenset(resolved) & frozenset(ids)
 
 
 def check_selection_is_runnable(
