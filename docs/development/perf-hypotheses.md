@@ -2975,10 +2975,12 @@ The round's candidates come from three places this points at.
   check-oracle (6), check-pytest-args (4), check-robustness (17),
   check-properties (7), check-spike (7) — all green. mypy --strict, ruff
   check/format, interrogate, pydoclint clean.
-- **Status: implemented, awaiting QA sign-off (verdict-selection input —
-  the standing rule) before merge. The differential check
-  (`scripts/differential.py`) and the oracle suite are the standing
-  instruments for that review.**
+- **Status: implemented and merged — PR #115, 2026-11-15.** The full gate
+  battery above was green at merge time and the A/B verdicts were equal on
+  all three shapes. As a verdict-selection input this change sits under the
+  standing QA rule; the differential check (`scripts/differential.py`) and
+  the oracle suite remain the standing instruments for any follow-up that
+  touches the map's key or its round-trip.
 
 ### H44 — `posix_spawn` the cold-fallback children (and the probe child)
 
